@@ -724,8 +724,9 @@ export function formatPlanPreviewSummary(params: {
   localEditsExcluded?: boolean;
 }): string {
   const { targetLabel, modelLabel, concurrency, coverage, plan } = params;
+  const cleanTarget = targetLabel.replace(/^\((.*)\)$/, "$1");
   const lines: string[] = [
-    `Review Plan (${targetLabel})`,
+    `Review Plan (${cleanTarget})`,
     `Model: ${modelLabel} | Max parallel workers: ${concurrency}`,
     `Files: ${coverage.counts.eligible} eligible, ${coverage.counts.excluded} excluded, ${coverage.counts.unsupported} unsupported`,
   ];

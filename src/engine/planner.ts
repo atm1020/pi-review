@@ -323,9 +323,52 @@ export function planReview(options: PlanReviewOptions): ReviewPlan {
     eligibleFiles.length <= limits.maxFilesPerBundle &&
     totalChangedLines <= limits.maxChangedLinesPerBundle;
 
-  const groups: RawGroup[] = fitsSingleWholeChangeBundle
+  const rawGroups: RawGroup[] = fitsSingleWholeChangeBundle
     ? [{ groupKey: ".", files: eligibleFiles }]
     : groupEligibleFiles(eligibleFiles, options.evidenceByFile);
+
+  // Bin-pack small directory groups together so large PRs produce a few balanced bundles
+  // (e.g. 2-3 bundles covering both correctness & regression) instead of 12+ tiny 1-file bundles
+  // that overflow the discovery cap and starve secondary lenses.
+  const groups: RawGroup[] = [];
+  if (fitsSingleWholeChangeBundle || limits.maxFilesPerBundle <= 1) {
+    groups.push(...rawGroups);
+  } else {
+    let packedFiles: string[] = [];
+    let packedLines = 0;
+    const flushPacked = () => {
+      if (packedFiles.length === 0) return;
+      packedFiles.sort((a, b) => a.localeCompare(b));
+      groups.push({
+        groupKey: path.posix.dirname(packedFiles[0]!),
+        files: packedFiles,
+      });
+      packedFiles = [];
+      packedLines = 0;
+    };
+
+    for (const g of rawGroups) {
+      const gLines = g.files.reduce((sum, f) => sum + getChangedLines(f), 0);
+      if (
+        packedFiles.length > 0 &&
+        (packedFiles.length + g.files.length > limits.maxFilesPerBundle ||
+          packedLines + gLines > limits.maxChangedLinesPerBundle)
+      ) {
+        flushPacked();
+      }
+      if (
+        g.files.length > limits.maxFilesPerBundle ||
+        gLines > limits.maxChangedLinesPerBundle
+      ) {
+        flushPacked();
+        groups.push(g);
+      } else {
+        packedFiles.push(...g.files);
+        packedLines += gLines;
+      }
+    }
+    flushPacked();
+  }
   const bundles: PlannedBundle[] = [];
   let bundleSeq = 1;
 
