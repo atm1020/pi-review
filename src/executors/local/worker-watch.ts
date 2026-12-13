@@ -428,6 +428,18 @@ export class WorkerWatchStore {
       return;
     }
 
+    if (type === "message_end" && typeof ev.message === "object" && ev.message !== null) {
+      const msg = ev.message as Record<string, unknown>;
+      if (msg.stopReason === "error") {
+        const errMsg =
+          typeof msg.errorMessage === "string" && msg.errorMessage.trim().length > 0
+            ? msg.errorMessage.trim()
+            : "Model returned stopReason=error";
+        this.appendLog(worker, "error", `Model error: ${errMsg}`, now);
+      }
+      return;
+    }
+
     if (type === "auto_retry_start") {
       const attempt = typeof ev.attempt === "number" ? ev.attempt : "?";
       const errMsg = typeof ev.errorMessage === "string" ? ev.errorMessage : "";

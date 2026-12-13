@@ -374,6 +374,7 @@ export class PiWorkerAdapter implements WorkerProcessAdapter {
     let latestUsage: TokenUsage = emptyTokenUsage();
     let aborted = false;
     let spawnError: string | undefined;
+    let lastModelError: string | undefined;
 
     try {
       const child = spawn(command, args, {
@@ -445,6 +446,20 @@ export class PiWorkerAdapter implements WorkerProcessAdapter {
               role: task.role,
               usage: latestUsage,
             });
+          }
+          if (
+            record.parsed.type === "message_end" &&
+            typeof record.parsed.message === "object" &&
+            record.parsed.message !== null
+          ) {
+            const msg = record.parsed.message as Record<string, unknown>;
+            if (msg.stopReason === "error") {
+              const errMsg =
+                typeof msg.errorMessage === "string" && msg.errorMessage.trim().length > 0
+                  ? msg.errorMessage.trim()
+                  : "Model returned stopReason=error";
+              lastModelError = redactSecrets(errMsg, allSecrets);
+            }
           }
         }
       };
@@ -546,6 +561,9 @@ export class PiWorkerAdapter implements WorkerProcessAdapter {
       } else if (startupVerification && !startupVerification.verified) {
         status = "invalid_submission";
         error = `Worker tool isolation check failed: unexpected=[${startupVerification.unexpectedTools.join(",")}] missing=[${startupVerification.missingTools.join(",")}]`;
+      } else if (!submission && lastModelError) {
+        status = "failed";
+        error = `Model error: ${lastModelError}`;
       } else if (!submission) {
         status = "invalid_submission";
         error = error ?? "Worker completed without submitting a valid result";
