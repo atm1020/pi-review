@@ -1,0 +1,98 @@
+{
+  "schemaVersion": "1.0",
+  "profileVersion": "1.0",
+  "name": "review-validator",
+  "role": "validator",
+  "description": "Sandboxed nono profile for pi-review evidence, adversarial, and tie-breaker validator workers. Restricts reads to the frozen snapshot and runtime, writes strictly to the private attempt directory, denies cross-task/sibling verdict reads, and blocks host home, Docker socket, and Git publishing credentials.",
+  "failClosed": true,
+  "filesystem": {
+    "readOnly": [
+      "${PI_REVIEW_SNAPSHOT_ROOT}",
+      "/app/dist",
+      "/app/profiles",
+      "/app/node_modules",
+      "/usr",
+      "/lib",
+      "/lib64",
+      "/etc/ssl/certs",
+      "/etc/resolv.conf"
+    ],
+    "readWrite": [
+      "${PI_REVIEW_ATTEMPT_DIR}"
+    ],
+    "deny": [
+      "/home",
+      "/root",
+      "${HOME}",
+      "${HOME}/.ssh",
+      "${HOME}/.gitconfig",
+      "${HOME}/.git-credentials",
+      "${HOME}/.netrc",
+      "${HOME}/.aws",
+      "${HOME}/.kube",
+      "/var/run/docker.sock",
+      "/run/docker.sock",
+      "${PI_REVIEW_RUN_ROOT}/tasks",
+      "${PI_REVIEW_RUN_ROOT}/accepted",
+      "${PI_REVIEW_RUN_ROOT}/verdicts.json",
+      "${PI_REVIEW_RUN_ROOT}/decisions.json"
+    ]
+  },
+  "network": {
+    "mode": "allowlist",
+    "allow": [
+      "api.openai.com:443",
+      "chatgpt.com:443",
+      "${PI_REVIEW_INFERENCE_GATEWAY}"
+    ],
+    "denyPrivateRanges": true,
+    "denyMetadataEndpoints": true
+  },
+  "kernel": {
+    "landlock": {
+      "enabled": true,
+      "bestEffort": false
+    },
+    "seccomp": {
+      "enabled": true,
+      "mode": "filter"
+    }
+  },
+  "environment": {
+    "inherit": false,
+    "allow": [
+      "PATH",
+      "LANG",
+      "NODE_ENV",
+      "PI_REVIEW_TASK_FILE",
+      "PI_OFFLINE",
+      "OPENAI_API_KEY",
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "NO_PROXY",
+      "SSL_CERT_FILE",
+      "NODE_EXTRA_CA_CERTS"
+    ],
+    "deny": [
+      "GIT_ASKPASS",
+      "GIT_CONFIG_PARAMETERS",
+      "SSH_AUTH_SOCK",
+      "DOCKER_HOST",
+      "GH_TOKEN",
+      "GITHUB_TOKEN",
+      "NPM_TOKEN"
+    ]
+  },
+  "tools": [
+    "review_context",
+    "review_read",
+    "review_search",
+    "review_submit"
+  ],
+  "isolation": {
+    "crossTaskAccess": "denied",
+    "independentVerdictIsolation": true,
+    "allowChildWorkerLaunch": false,
+    "allowRepositoryBuildsOrTests": false
+  }
+}

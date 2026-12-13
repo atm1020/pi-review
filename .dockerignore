@@ -1,0 +1,12 @@
+node_modules
+dist
+.git
+.gitignore
+.review
+.herdr-scheduler
+test
+coverage
+*.log
+.env
+.env.*
+Local-review-plan.html

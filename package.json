@@ -11,6 +11,9 @@
   "engines": {
     "node": ">=22.19.0"
   },
+  "bin": {
+    "pi-review": "./dist/src/cli/index.js"
+  },
   "pi": {
     "extensions": [
       "./src/coordinator/index.ts"

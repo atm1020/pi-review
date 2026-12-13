@@ -15,6 +15,12 @@ import {
 import { emptyTokenUsage } from "../../engine/index.js";
 import { IncrementalJsonlParser } from "./jsonl.js";
 import { BoundedTextSink, redactSecrets } from "./redaction.js";
+import {
+  checkSandboxCompatibility,
+  SandboxEnforcementError,
+  type SandboxCheckOptions,
+  type SandboxCompatibilityReport,
+} from "./sandbox-check.js";
 import type { WorkerProcessAdapter, WorkerRunOptions } from "./types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -55,8 +61,18 @@ export interface PiWorkerAdapterConfig {
   /** Set PI_OFFLINE=1 in the worker process (default false). */
   offline?: boolean;
   useNono?: boolean;
+  /** Fail closed if required kernel/nono sandbox controls cannot be enforced before launching any worker. */
+  requireSandbox?: boolean;
   nonoBinary?: string;
   nonoProfile?: string;
+  /** Optional sandbox compatibility checker override (used for deterministic testing). */
+  sandboxChecker?: (
+    options?: SandboxCheckOptions,
+  ) => Promise<SandboxCompatibilityReport>;
+  sandboxCheckOptions?: Omit<
+    SandboxCheckOptions,
+    "requireNono" | "nonoBinary" | "snapshotRoot" | "attemptDir"
+  >;
   maxLogBytes?: number;
   killGraceMs?: number;
   extraEnv?: Record<string, string>;
@@ -264,7 +280,7 @@ export function buildPiWorkerArgs(
 
   piArgs.push("-p", prompt);
 
-  if (config.useNono) {
+  if (config.useNono || config.requireSandbox) {
     const nonoBinary = config.nonoBinary ?? "nono";
     const profile =
       config.nonoProfile ??
@@ -290,6 +306,21 @@ export class PiWorkerAdapter implements WorkerProcessAdapter {
   ): Promise<WorkerProcessResult> {
     const startedAt = Date.now();
     await mkdir(task.attemptDir, { recursive: true });
+
+    // Fail closed before launching any worker when nono/sandbox enforcement is requested.
+    if (this.config.useNono || this.config.requireSandbox) {
+      const checker = this.config.sandboxChecker ?? checkSandboxCompatibility;
+      const report = await checker({
+        ...this.config.sandboxCheckOptions,
+        requireNono: true,
+        nonoBinary: this.config.nonoBinary,
+        snapshotRoot: task.snapshotRoot,
+        attemptDir: task.attemptDir,
+      });
+      if (!report.compatible) {
+        throw new SandboxEnforcementError(report);
+      }
+    }
 
     const isolatedAgentDir = path.join(task.attemptDir, "agent-dir");
     await mkdir(isolatedAgentDir, { recursive: true });
