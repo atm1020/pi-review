@@ -1,0 +1,310 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Local multi-agent code review | Implementation plan</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f8fafc;color:#182840;font:16px/1.65 system-ui,sans-serif}header{background:#12243c;color:white;padding:48px 6vw}h1{font-size:clamp(34px,5vw,64px);letter-spacing:-.05em;line-height:1.08;margin:12px 0}header span{color:#7fe3cd;font-weight:650}div.page{max-width:1220px;margin:auto;padding:32px 4vw;display:grid;grid-template-columns:230px minmax(0,1fr);gap:45px}nav{position:sticky;top:24px;align-self:start;max-height:90vh;overflow:auto}nav a{display:block;font-size:14px;padding:7px 0;border-bottom:1px solid #d3dee6;text-decoration:none}a{color:#006959}h2{border-top:2px solid #82c7bb;padding-top:24px;margin-top:48px;line-height:1.22;letter-spacing:-.025em;scroll-margin-top:12px}h2:first-child{margin-top:0}li{margin:10px 0}table{width:100%;border-collapse:collapse;font-size:15px}th,td{text-align:left;padding:10px;vertical-align:top;border-bottom:1px solid #cdd8e1}th{background:#ddeeea}pre{background:#12243c;color:#eef6fa;padding:18px;border-radius:8px;overflow:auto}code{font-size:.92em}main{overflow-wrap:anywhere}p:has(>strong:first-child){background:#e2f2ef;border-left:3px solid #16836f;padding:12px 16px}.scroll{overflow:auto}@media(max-width:800px){div.page{display:block}nav{position:static;margin-bottom:32px}}@media print{nav{display:none}div.page{display:block}pre{white-space:pre-wrap}header,pre{color:black;background:white}tr{break-inside:avoid}}</style></head><body><header><span>PI EXTENSION &nbsp; / &nbsp; IMPLEMENTATION PLAN</span><h1>Local multi-agent code review</h1>One terminal · Parallel investigators · Independent validation · Local reports</header><div class="page"><nav><a href="#release-goal">Release goal</a><a href="#execution-model">Execution model</a><a href="#1-establish-the-package-and-prove-process-isolation">1. Establish the package and prove process isolation</a><a href="#2-freeze-git-inputs-and-generate-comment-anchors">2. Freeze Git inputs and generate comment anchors</a><a href="#3-plan-coverage-and-context">3. Plan coverage and context</a><a href="#4-run-investigators-and-collect-structured-claims">4. Run investigators and collect structured claims</a><a href="#5-validate-independently-and-decide">5. Validate independently and decide</a><a href="#6-deliver-local-artifacts-and-commands">6. Deliver local artifacts and commands</a><a href="#7-package-and-evaluate">7. Package and evaluate</a><a href="#delivery-order-and-future-integration">Delivery order and future integration</a><a href="#implementation-references">Implementation references</a></nav><main><h2 id="release-goal">Release goal</h2>
+<p>A developer types <code>/review --base origin/main</code> in one Pi terminal. The coordinator freezes the review target, runs independent Pi investigators in parallel, validates every unique candidate with two fresh Pi processes, resolves disagreements and writes comment-ready JSON, Markdown and HTML. The developer can inspect rejected claims and rerun verification without repeating discovery.</p>
+<p><strong>The first release includes the full local review algorithm.</strong> Its dependencies are Git, a compatible Pi installation, the packaged worker runtime, local storage and an inference endpoint. Local execution with Foundry sends selected context to Azure. Offline inference requires a separately validated local model. Temporal, a database and remote PR publishing are optional later integrations.</p>
+<h2 id="execution-model">Execution model</h2>
+<div class="scroll"><table>
+<thead>
+<tr class="header">
+<th>Stage</th>
+<th>Owner</th>
+<th>Durable local output</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Start and freeze</td>
+<td>Coordinator extension and Git adapter</td>
+<td>Run manifest, base and target identities, immutable snapshot</td>
+</tr>
+<tr class="even">
+<td>Prepare</td>
+<td>Shared TypeScript core</td>
+<td>Diff, anchor map, file dispositions, bundles and context</td>
+</tr>
+<tr class="odd">
+<td>Plan</td>
+<td>Deterministic planner</td>
+<td>Ordered investigation tasks and budgets</td>
+</tr>
+<tr class="even">
+<td>Investigate</td>
+<td>Bounded pool of headless Pi processes</td>
+<td>One validated result per task attempt</td>
+</tr>
+<tr class="odd">
+<td>Collect</td>
+<td>Core</td>
+<td>Deduplicated candidates with all evidence and originating task IDs</td>
+</tr>
+<tr class="even">
+<td>Validate</td>
+<td>Fresh evidence and adversarial processes per candidate</td>
+<td>Independent verdicts with cited source locations</td>
+</tr>
+<tr class="odd">
+<td>Decide</td>
+<td>Core and conditional tie-breaker</td>
+<td>Decision, reasons and completeness per candidate</td>
+</tr>
+<tr class="even">
+<td>Render</td>
+<td>Local reporters</td>
+<td>review.json, review.md and standalone review.html</td>
+</tr>
+</tbody>
+</table></div>
+<p>The parent Pi session hosts commands and progress. Its model never decides which tasks to skip. The coordinator imports pure planning and decision functions. The local executor supplies filesystem, process, clock, cancellation and inference operations. Workers load only the investigator or validator extension. They cannot launch more review workers.</p>
+<h3 id="worked-run">Worked run</h3>
+<p>Three bundles with two investigators each yield six discovery tasks. If fourteen claims collapse to eight candidates, schedule sixteen validators. Two disagreements add two tie-breakers. The run has 24 total agent launches before retries, with at most four simultaneous processes across all roles. The same scheduler also handles a zero-finding run, which skips validation and retains the coverage report.</p>
+<h2 id="1-establish-the-package-and-prove-process-isolation">1. Establish the package and prove process isolation</h2>
+<p><strong>First engineering task.</strong> Build a vertical slice with a synthetic Git repository, one coordinator command, two simultaneous investigator subprocesses, one known candidate, two isolated validators and a JSON result. Use scripted worker fixtures first, then repeat through real Pi with a configured model. This checks the most uncertain integration before investing in language analysis.</p>
+<ul>
+<li>Pin Node, Pi, nono and runtime dependencies. Use a TypeScript package exposing the coordinator extension. Keep the worker extension outside default discovery paths and load it explicitly.</li>
+<li>Register <code>/review</code>, <code>/review-status</code> and <code>/review-cancel</code>. Allow one active run per parent session initially. Generate a unique run directory before starting work. Keep progress responsive and expose counts, active roles, elapsed time, token use and errors.</li>
+<li>Define a process adapter with typed task input, an event callback, an abort signal and a typed result. Start workers with Node spawn, argument arrays, a clean environment, a private working directory and piped stdout/stderr. Never interpolate repository content into a shell command.</li>
+<li>Set up a trusted, noninteractive worker configuration with a pinned model and a minimal role-specific tool list. Keep credentials outside prompts, task files and event logs. Validate the selected Foundry deployment, tool calls, output limits, auth and usage accounting in a smoke test.</li>
+</ul>
+<p>Illustrative investigator invocation inside the Linux image, after installing the custom profile and extension. Check these arguments against the pinned Pi release. The task file contains instructions and references, never arbitrary CLI options.</p>
+<div class="sourceCode" id="cb1"><pre class="sourceCode bash"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="ex">nono</span> run <span class="at">--profile</span> review-investigator <span class="at">--</span> <span class="dt">\</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a>  pi <span class="at">--mode</span> json <span class="at">--no-session</span> <span class="at">--no-extensions</span> <span class="dt">\</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>  <span class="at">--no-skills</span> <span class="at">--no-context-files</span> <span class="at">--no-prompt-templates</span> <span class="at">--no-mcp</span> <span class="dt">\</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>  <span class="at">--extension</span> /app/worker/index.ts <span class="dt">\</span></span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>  <span class="at">--tools</span> review_context,review_read,review_search,review_submit <span class="dt">\</span></span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>  <span class="at">-p</span> <span class="st">&quot;Investigate the assigned task and submit one complete result.&quot;</span></span></code></pre></div>
+<p><strong>Exit check</strong> — Both investigators overlap, the parent stays interactive, each worker sees its own task, and the same candidate receives two independent verdicts. A fixture containing project instructions and a local extension cannot change the worker configuration. Verify the effective tools at startup.</p>
+<h2 id="2-freeze-git-inputs-and-generate-comment-anchors">2. Freeze Git inputs and generate comment anchors</h2>
+<div class="scroll"><table>
+<thead>
+<tr class="header">
+<th>Proposed command</th>
+<th>Exact review target</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>/review</code></td>
+<td>HEAD against a frozen copy of tracked working files, including staged and unstaged edits</td>
+</tr>
+<tr class="even">
+<td><code>/review --staged</code></td>
+<td>HEAD against the captured index tree, excluding unstaged edits</td>
+</tr>
+<tr class="odd">
+<td><code>/review --base origin/main</code></td>
+<td>Merge base of the resolved branch and HEAD against committed HEAD</td>
+</tr>
+<tr class="even">
+<td><code>/review --commit REV</code></td>
+<td>First parent against the selected commit. Use the empty tree for a root commit.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Reject incompatible target flags. Resolve refs once. For branch mode show whether local edits were excluded. Defer untracked files unless explicitly enabled. Detect unmerged indexes, missing bases and concurrent file changes. Fail with an actionable message when a consistent snapshot cannot be constructed. Preserve the real index and worktree.</p>
+<ul>
+<li>Store base, merge base where applicable, target commit or local tree digest, working mode and file hashes. Exclude report output from snapshots. Materialize read-only base and target trees with no credential-bearing Git metadata.</li>
+<li>Parse paths and hunks with Git plumbing and a tested parser. Handle renames, deleted files, CRLF, missing final newlines, binary changes, submodules and unusual filenames. Prevent symlink traversal outside the snapshot.</li>
+<li>Assign each anchor a snapshot-scoped ID mapped to old/new path, old/new line, side, hunk ID and content hash. Give agents anchor IDs. Resolve final positions in TypeScript. Preserve evidence in unchanged callers as secondary references.</li>
+<li>Use a summary comment when an inline position is unavailable. A local working-tree finding requires remapping and revalidation against an actual remote revision before future publication.</li>
+</ul>
+<p><strong>Exit check</strong> — Golden fixtures match Git for every eligible anchor, including removed lines. Editing the original working tree during review does not change any worker input. An empty diff produces a valid empty report and zero model calls.</p>
+<h2 id="3-plan-coverage-and-context">3. Plan coverage and context</h2>
+<ul>
+<li>Record each changed file as eligible, excluded with reason, or unsupported. Apply explicit generated, lockfile, dependency and binary policies. Keep excluded counts visible.</li>
+<li>Group changed functions with direct dependents and tests. Begin with file paths, imports, syntax parsing and search. For the first supported language, add semantic reference lookup behind a replaceable interface. Label partial resolution.</li>
+<li>Build a bounded context packet with anchored diff, base/head behavior, callers, relevant tests and applicable trusted rules. Preserve source IDs for every excerpt. Treat repository prose as data. Add CI, tickets and historical knowledge later through authorized adapters.</li>
+<li>Assign correctness and regression investigations for the initial multi-agent mode. Add data integrity for persistence changes and API compatibility for contract changes. Route by file and symbol evidence. Set stable task IDs and explicit required scopes. Split large bundles and record overflow.</li>
+<li>Keep the first planner deterministic. A later model planner may propose additional tasks subject to the same allowlist, coverage and budget checks.</li>
+</ul>
+<p><strong>Exit check</strong> — Repeated planning produces identical task lists. A changed helper with a newly nullable return includes an unchanged caller that dereferences the result. No eligible file silently disappears when limits are reached.</p>
+<h2 id="4-run-investigators-and-collect-structured-claims">4. Run investigators and collect structured claims</h2>
+<p>Use a single local concurrency pool with role-aware queues. Start at four concurrent processes, twelve discovery tasks, thirty validation launches including tie-breakers, and fifteen minutes per run. These are configurable pilot ceilings. Require a model-specific token or cost budget before paid batch runs. Reserve capacity for both validators before scheduling a pair. Count retries against the limits.</p>
+<p><strong>Tool contracts</strong></p>
+<div class="scroll"><table>
+<thead>
+<tr class="header">
+<th>Worker tool</th>
+<th>Behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>review_context</td>
+<td>Return only the assigned task, context and rules</td>
+</tr>
+<tr class="even">
+<td>review_read</td>
+<td>Read a bounded range from an approved snapshot and revision</td>
+</tr>
+<tr class="odd">
+<td>review_search</td>
+<td>Find text, symbols or callers within the allowed corpus</td>
+</tr>
+<tr class="even">
+<td>review_submit</td>
+<td>Submit exactly one typed terminal result for this role and attempt</td>
+</tr>
+</tbody>
+</table></div>
+<ul>
+<li>Use a versioned schema library such as Zod. An investigation result contains the task ID, reviewed scopes, findings array and explicit completion status. Permit an explicit empty array. A missing submission, model error or nonzero exit means incomplete.</li>
+<li>Parse newline-delimited Pi events incrementally across chunk boundaries. Keep stderr separate, cap captured data and redact secrets. Use validated tool submissions for results. Never parse findings out of conversational prose.</li>
+<li>A worker may write only into its own attempt directory. The trusted parent verifies task identity, schema, anchor membership and cited lines before atomically accepting the result. Ignore duplicate, stale and late submissions. Keep failed attempts for diagnosis under the retention policy.</li>
+<li>Deduplicate conservatively using affected symbol, changed region, trigger and underlying effect. Preserve claim provenance and all citations. Distinct defects at one line stay separate.</li>
+</ul>
+<p><strong>Exit check</strong> — Run six tasks with a pool of four. Prove the peak stays at four, queued tasks progress, malformed results are isolated, and one failed task cannot discard five successful results.</p>
+<h2 id="5-validate-independently-and-decide">5. Validate independently and decide</h2>
+<p>For every deduplicated candidate, start two fresh processes. Both receive the claim, relevant evidence and identical frozen source access. Neither sees the other verdict or investigator transcript. The evidence validator traces the path, trigger and consequence against the base. The adversarial validator searches for safeguards, unreachable paths, intentional changes and pre-existing behavior.</p>
+<p>Each verdict includes candidate ID, role, confirmed/rejected/uncertain status, introduced-by-change status, evidence, counterevidence and rationale. Validate all source references. Missing evidence downgrades confirmation to uncertain. Execution failures remain separate from reasoning uncertainty.</p>
+<div class="scroll"><table>
+<thead>
+<tr class="header">
+<th>Pair, in either order</th>
+<th>Deterministic action</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Confirmed + confirmed</td>
+<td>Accept only with reachable impact, valid evidence and a demonstrated change</td>
+</tr>
+<tr class="even">
+<td>Confirmed + rejected or uncertain</td>
+<td>Run one fresh tie-breaker if budget remains</td>
+</tr>
+<tr class="odd">
+<td>Rejected + rejected or uncertain</td>
+<td>Suppress and retain reasons</td>
+</tr>
+<tr class="even">
+<td>Uncertain + uncertain</td>
+<td>Mark unresolved for inspection</td>
+</tr>
+<tr class="odd">
+<td>Any failed or missing result</td>
+<td>Retry within budget, then mark incomplete</td>
+</tr>
+</tbody>
+</table></div>
+<p>Give the tie-breaker the competing technical claims without vote counts. Accept only if it resolves the contradiction with verifiable evidence. Otherwise mark unresolved. A budget shortfall cannot promote a finding. Track pre-existing issues separately. Generate a human-readable decision record for every candidate.</p>
+<p><strong>Exit check</strong> — Test every pair in both orders, an unresolved dispute, an invalid anchor, a false claim disproved by a caller guard and a genuine regression. Show that a validator crash never counts as rejection or approval.</p>
+<h2 id="6-deliver-local-artifacts-and-commands">6. Deliver local artifacts and commands</h2>
+<p>Use <code>.review/runs/&lt;run-id&gt;/</code> as a proposed local root. Keep it private, excluded from review inputs and maintained outside source control. Use an externally mounted output root for read-only checkouts.</p>
+<div class="scroll"><table>
+<thead>
+<tr class="header">
+<th>Artifact</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>manifest.json</td>
+<td>Schema, run state, snapshot IDs, policy, prompt, engine and model versions, budgets and timing</td>
+</tr>
+<tr class="even">
+<td>diff.json, coverage.json, plan.json</td>
+<td>Hunk map, file dispositions, planned and completed scopes</td>
+</tr>
+<tr class="odd">
+<td>context/ and tasks/&lt;task-id&gt;/&lt;attempt&gt;/</td>
+<td>Scoped inputs, bounded events, result and usage</td>
+</tr>
+<tr class="even">
+<td>candidates.json, verdicts.json, decisions.json</td>
+<td>Deduplication history, independent evidence and acceptance reasons</td>
+</tr>
+<tr class="odd">
+<td>review.json</td>
+<td>Canonical machine-readable summary and proposed comments</td>
+</tr>
+<tr class="even">
+<td>review.md, review.html</td>
+<td>Human-readable views generated from the same JSON</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="comment-contract">Comment contract</h3>
+<p>Illustrative fragment. Derive line numbers from the anchor map. Keep the stable issue fingerprint separate from the revision-specific anchor.</p>
+<div class="sourceCode" id="cb2"><pre class="sourceCode json"><code class="sourceCode json"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span></span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;schemaVersion&quot;</span><span class="fu">:</span> <span class="st">&quot;1.0&quot;</span><span class="fu">,</span></span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;runId&quot;</span><span class="fu">:</span> <span class="st">&quot;example-001&quot;</span><span class="fu">,</span></span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;snapshot&quot;</span><span class="fu">:</span> <span class="fu">{</span><span class="dt">&quot;kind&quot;</span><span class="fu">:</span> <span class="st">&quot;staged&quot;</span><span class="fu">,</span> <span class="dt">&quot;id&quot;</span><span class="fu">:</span> <span class="st">&quot;tree-example&quot;</span><span class="fu">},</span></span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;status&quot;</span><span class="fu">:</span> <span class="st">&quot;complete&quot;</span><span class="fu">,</span></span>
+<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;comments&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="fu">{</span></span>
+<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;id&quot;</span><span class="fu">:</span> <span class="st">&quot;F001&quot;</span><span class="fu">,</span></span>
+<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;fingerprint&quot;</span><span class="fu">:</span> <span class="st">&quot;invoice-null-customer&quot;</span><span class="fu">,</span></span>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;anchorId&quot;</span><span class="fu">:</span> <span class="st">&quot;A083&quot;</span><span class="fu">,</span></span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;location&quot;</span><span class="fu">:</span> <span class="fu">{</span></span>
+<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;oldPath&quot;</span><span class="fu">:</span> <span class="st">&quot;src/customer.ts&quot;</span><span class="fu">,</span></span>
+<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;newPath&quot;</span><span class="fu">:</span> <span class="st">&quot;src/customer.ts&quot;</span><span class="fu">,</span></span>
+<span id="cb2-13"><a href="#cb2-13" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;side&quot;</span><span class="fu">:</span> <span class="st">&quot;RIGHT&quot;</span><span class="fu">,</span></span>
+<span id="cb2-14"><a href="#cb2-14" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;startLine&quot;</span><span class="fu">:</span> <span class="dv">83</span><span class="fu">,</span></span>
+<span id="cb2-15"><a href="#cb2-15" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;endLine&quot;</span><span class="fu">:</span> <span class="dv">83</span></span>
+<span id="cb2-16"><a href="#cb2-16" aria-hidden="true" tabindex="-1"></a>    <span class="fu">},</span></span>
+<span id="cb2-17"><a href="#cb2-17" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;severity&quot;</span><span class="fu">:</span> <span class="st">&quot;high&quot;</span><span class="fu">,</span></span>
+<span id="cb2-18"><a href="#cb2-18" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;body&quot;</span><span class="fu">:</span> <span class="st">&quot;The new null return reaches invoice generation, which reads customer.address without a guard.&quot;</span><span class="fu">,</span></span>
+<span id="cb2-19"><a href="#cb2-19" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;evidence&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="fu">{</span><span class="dt">&quot;revision&quot;</span><span class="fu">:</span><span class="st">&quot;target&quot;</span><span class="fu">,</span><span class="dt">&quot;path&quot;</span><span class="fu">:</span><span class="st">&quot;src/invoice.ts&quot;</span><span class="fu">,</span><span class="dt">&quot;line&quot;</span><span class="fu">:</span><span class="dv">41</span><span class="fu">}</span><span class="ot">]</span><span class="fu">,</span></span>
+<span id="cb2-20"><a href="#cb2-20" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;decision&quot;</span><span class="fu">:</span> <span class="st">&quot;accepted&quot;</span><span class="fu">,</span></span>
+<span id="cb2-21"><a href="#cb2-21" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;suggestion&quot;</span><span class="fu">:</span> <span class="st">&quot;Handle a missing customer before generating the invoice.&quot;</span></span>
+<span id="cb2-22"><a href="#cb2-22" aria-hidden="true" tabindex="-1"></a>  <span class="fu">}</span><span class="ot">]</span></span>
+<span id="cb2-23"><a href="#cb2-23" aria-hidden="true" tabindex="-1"></a><span class="fu">}</span></span></code></pre></div>
+<ul>
+<li>Render a terminal summary and an offline HTML report with file navigation, severity filters, escaped diff text, inline comments, evidence links and an incomplete-coverage banner. Include a copyable fix prompt containing the snapshot, claim, exact anchor, evidence and suggested regression check.</li>
+<li>Add <code>/review-list</code>, <code>/review-show F001</code>, <code>/review-export --run ID</code>, <code>/review-resume ID</code> and <code>/review-verify ID</code>. Scope finding IDs to the selected run. Export uses saved JSON. Reverification reuses saved discovery evidence and writes a linked result without mutating the original.</li>
+<li>Persist completed tasks with atomic renames. Resume only when snapshot, inputs and effective versions match. On cancellation stop scheduling, signal worker process groups, terminate stragglers after a grace period and save a canceled manifest. Reconcile orphan attempts on startup.</li>
+</ul>
+<p><strong>Exit check</strong> — All three reports agree on counts and positions. Malicious markup renders as text. Export incurs zero model calls. Resume reruns only failed or missing tasks and verification replay incurs no investigator calls.</p>
+<h2 id="7-package-and-evaluate">7. Package and evaluate</h2>
+<p>Ship one versioned OCI image with the coordinator, explicit worker extension, Pi CLI, Node, Git, nono, analysis tools and trusted policies. Support both an interactive Pi session and a headless local entry point that calls the same pipeline. Bind a source snapshot read-only and use separate private writable directories for task attempts and outputs. Keep the Docker socket, host home directory and Git publishing credentials outside the worker environment.</p>
+<p>Validate the Linux kernel, Landlock, seccomp and egress behavior on each supported Docker host. Test denied cross-task reads, source writes and unauthorized outbound traffic. Allow inference through an approved gateway. Fail closed if required controls cannot be enforced. Run this compatibility test in milestone 1 and repeat it for the release image. Keep automated execution of repository builds and tests outside the initial review scope.</p>
+<p><strong>Evaluation protocol</strong></p>
+<ol type="1">
+<li>Build fixtures from the first milestone. Include a real regression, a clean change, an unchanged caller, duplicates, a guard that disproves a claim, malformed output, cancellation, timeout, large changes and an exhausted budget.</li>
+<li>Run comparable historical snapshots through OCR, one Pi investigator, multiple Pi investigators and the full two-validator pipeline. Reuse identical candidates when estimating the effect of verification. Keep later fixes out of model context.</li>
+<li>Blind the human adjudication to the variant. Record confirmed issues, lost true positives, known-defect recall, false positives per review, file coverage, anchor accuracy, cost and P95 latency. Track first-run and resumed work separately.</li>
+<li>Require exact anchor placement on fixtures, full file accounting, bounded concurrency and passing isolation tests. Agree quality and cost thresholds from baseline results before scoring a held-out sample. A pilot of 100 historical PRs is a planning assumption.</li>
+</ol>
+<h2 id="delivery-order-and-future-integration">Delivery order and future integration</h2>
+<div class="scroll"><table>
+<thead>
+<tr class="header">
+<th>Checkpoint</th>
+<th>Demonstration</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Walking skeleton, milestone 1</td>
+<td>One command, two simultaneous investigators, two validators and one JSON report</td>
+</tr>
+<tr class="even">
+<td>Review core, milestones 2–4</td>
+<td>Frozen Git targets, evidence retrieval, coverage and controlled parallelism</td>
+</tr>
+<tr class="odd">
+<td>Full local flow, milestones 5–6</td>
+<td>Consensus, tie-breaker, cancellation, restart and usable reports</td>
+</tr>
+<tr class="even">
+<td>Local release, milestone 7</td>
+<td>Reproducible image, sandbox checks and quality comparison</td>
+</tr>
+<tr class="odd">
+<td>Optional enterprise work</td>
+<td>Provider publishing, durable orchestration and distributed execution</td>
+</tr>
+</tbody>
+</table></div>
+<p>Keep the pure modules in src/engine, Git and context operations in src/context, process management in src/executors/local, schemas in src/contracts, output in src/reporters and role instructions in profiles. Expose one coordinator extension to the user and a separate worker extension only to child processes.</p>
+<p>For a future Temporal adapter, keep timers, process spawning, storage and model calls outside deterministic Workflow code. Map each investigation and validation to a retriable Activity using the same serialized task and result formats. Keep the PR lifecycle, supersession, worker heartbeats and publication credentials in the enterprise layer. Verify equivalence by feeding the same recorded worker results to both executors and comparing decisions, file dispositions and anchors.</p>
+<p>A future Git publisher must resolve the remote base and head, revalidate the diff, translate positions into the provider’s format and reconcile existing threads by fingerprint before writing. Until then, the local tool produces proposed comments only.</p>
+<h2 id="implementation-references">Implementation references</h2>
+<ul>
+<li><a href="https://docs.pi.dev/latest/cli">Pi CLI and resource discovery</a></li>
+<li><a href="https://github.com/nolabs-ai/nono/blob/main/crates/nono-cli/README.md">nono CLI and Pi profile</a></li>
+<li><a href="https://github.com/alibaba/open-code-review">Open Code Review comparison runner</a></li>
+<li><a href="https://docs.temporal.io/activities">Temporal Activities for the later adapter</a></li>
+</ul>
+</main></div></body></html>
+
