@@ -512,7 +512,11 @@ describe("Milestone 3: Deterministic multi-lens planner (src/engine/ + plan.json
       ],
     ]);
 
-    const plan = planReview({ coverage, evidenceByFile });
+    const plan = planReview({
+      coverage,
+      evidenceByFile,
+      limits: { maxFilesPerBundle: 1 },
+    });
 
     const billingBundle = plan.bundles.find((b) => b.scopes.includes("src/billing/calc.ts"));
     const dbBundle = plan.bundles.find((b) => b.scopes.includes("db/migrations/002_add_idx.sql"));

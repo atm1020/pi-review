@@ -26,8 +26,8 @@ export interface PlanningLimits {
 }
 
 export const DEFAULT_PLANNING_LIMITS: PlanningLimits = {
-  maxFilesPerBundle: 8,
-  maxChangedLinesPerBundle: 400,
+  maxFilesPerBundle: 30,
+  maxChangedLinesPerBundle: 2000,
   maxDiscoveryTasks: 12,
 };
 
@@ -310,7 +310,22 @@ export function planReview(options: PlanReviewOptions): ReviewPlan {
     return disp ? disp.addedLines + disp.deletedLines : 0;
   };
 
-  const groups = groupEligibleFiles(eligibleFiles, options.evidenceByFile);
+  const totalChangedLines = eligibleFiles.reduce(
+    (sum, f) => sum + getChangedLines(f),
+    0,
+  );
+
+  // Hybrid strategy: when the entire change fits within bundle limits (normal PRs),
+  // keep all eligible files in one whole-change bundle so each lens reviews the full PR
+  // with cross-directory visibility and zero overflow. Only split by imports/siblings/dirs
+  // on large PRs that exceed the bundle thresholds.
+  const fitsSingleWholeChangeBundle =
+    eligibleFiles.length <= limits.maxFilesPerBundle &&
+    totalChangedLines <= limits.maxChangedLinesPerBundle;
+
+  const groups: RawGroup[] = fitsSingleWholeChangeBundle
+    ? [{ groupKey: ".", files: eligibleFiles }]
+    : groupEligibleFiles(eligibleFiles, options.evidenceByFile);
   const bundles: PlannedBundle[] = [];
   let bundleSeq = 1;
 

@@ -334,6 +334,31 @@ export async function runLocalReview(
     });
     await writeJsonAtomic(planPath, plan);
 
+    // Load optional repository REVIEW.md (or .review/REVIEW.md) as team steering rules
+    const repoSteeringRules: TrustedRule[] = [];
+    for (const candidateRelPath of ["REVIEW.md", ".review/REVIEW.md"]) {
+      try {
+        const rawReviewMd = await readFile(
+          path.join(snapshot.targetDir, candidateRelPath),
+          "utf8",
+        );
+        const trimmed = rawReviewMd.trim();
+        if (trimmed.length > 0) {
+          repoSteeringRules.push({
+            id: `repo-${candidateRelPath.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}`,
+            title: `Repository steering (${candidateRelPath})`,
+            content:
+              trimmed.length > 6000
+                ? `${trimmed.slice(0, 6000)}\n...[truncated]`
+                : trimmed,
+          });
+          break;
+        }
+      } catch {
+        // Optional
+      }
+    }
+
     const contextPackets: Record<string, ContextPacket> = {};
     const scheduledBundleIds = new Set(plan.tasks.map((t) => t.bundleId));
     for (const bundle of plan.bundles) {
@@ -344,7 +369,7 @@ export async function runLocalReview(
         scopes: bundle.scopes,
         referenceProvider: options.referenceProvider,
         trustedRules: resolveBuiltInRules(bundle.scopes, {
-          extraTrustedRules: options.trustedRules,
+          extraTrustedRules: [...repoSteeringRules, ...(options.trustedRules ?? [])],
         }),
         budget: options.contextBudget,
       });
@@ -500,6 +525,7 @@ export async function runLocalReview(
         `attempt-${attempt}`,
       );
       const packet = contextPackets[plannedTask.bundleId];
+      const { fileHashes: _omitHashes, ...compactSnapshotInfo } = snapshot.info;
       return {
         schemaVersion: SCHEMA_VERSION,
         runId,
@@ -519,8 +545,7 @@ export async function runLocalReview(
           bundleId: plannedTask.bundleId,
           scopes: plannedTask.scopes,
           routingReasons: plannedTask.routingReasons,
-          snapshot: snapshot.info,
-          diff: snapshot.diffText,
+          snapshot: compactSnapshotInfo,
           anchoredDiff: packet?.anchoredDiff ?? snapshot.parsedDiff.anchoredDiff,
           anchors: packet?.anchors ?? snapshot.parsedDiff.anchors,
           packet,
@@ -542,9 +567,9 @@ export async function runLocalReview(
             : "tie-breaker";
       const taskId = `val-${candidate.id}-${suffix}`;
       const attemptDir = path.join(runDir, "tasks", taskId, `attempt-${attempt}`);
+      const { fileHashes: _omitHashes, ...compactSnapshotInfo } = snapshot.info;
       const contextPacket: Record<string, unknown> = {
-        snapshot: snapshot.info,
-        diff: snapshot.diffText,
+        snapshot: compactSnapshotInfo,
         anchoredDiff: snapshot.parsedDiff.anchoredDiff,
         anchors: snapshot.parsedDiff.anchors,
         candidate,

@@ -276,6 +276,21 @@ export function renderTerminalSummary(params: RenderTerminalSummaryParams): stri
     lines.push(`Coverage notice: ${incompleteReasons.join(" ")}`);
   }
 
+  if (report.errors.length > 0) {
+    // Summarize top unique error reasons cleanly
+    const reasonCounts = new Map<string, number>();
+    for (const err of report.errors) {
+      const colonIdx = err.indexOf(": ");
+      const reason = colonIdx !== -1 ? err.slice(colonIdx + 2) : err;
+      reasonCounts.set(reason, (reasonCounts.get(reason) ?? 0) + 1);
+    }
+    const topReasons = [...reasonCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 2)
+      .map(([msg, count]) => (count > 1 ? `${msg} (×${count})` : msg));
+    lines.push(`Errors: ${topReasons.join(" | ")}`);
+  }
+
   if (params.reportPath || params.markdownPath || params.htmlPath) {
     const artifacts = [
       params.reportPath ? `json=${params.reportPath}` : null,

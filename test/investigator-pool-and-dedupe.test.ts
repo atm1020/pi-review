@@ -335,6 +335,7 @@ describe("Milestone 4 Exit Check: 6 tasks with pool of 4, isolation of failed & 
     const outcome = await runLocalReview({
       repoRoot: repoDir,
       adapter,
+      planningLimits: { maxFilesPerBundle: 1 },
       ceilings: { maxConcurrency: 4 },
     });
 
@@ -482,6 +483,7 @@ describe("Milestone 4 Exit Check: 6 tasks with pool of 4, isolation of failed & 
     const outcome = await runLocalReview({
       repoRoot: repoDir,
       adapter,
+      planningLimits: { maxFilesPerBundle: 1 },
       ceilings: { maxConcurrency: 4 },
     });
 
