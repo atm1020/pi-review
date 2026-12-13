@@ -27,6 +27,13 @@ const BUILT_IN_RULES: readonly BuiltInRuleDef[] = [
     lenses: ["correctness", "api_compatibility"],
   },
   {
+    id: "builtin-production-reliability",
+    title: "Production Reliability & Resilience",
+    content:
+      "Flag production-breaking hazards: missing timeouts/cancellation propagation, deadlocks, unbounded memory/queue/goroutine growth, retry storms, crash/panic paths on malformed external input, and blocking hot paths.",
+    lenses: ["correctness", "regression"],
+  },
+  {
     id: "builtin-concurrency",
     title: "Async & Concurrency Safety",
     content: "Check for missing await, unhandled promise rejections, check-then-act races on shared state or filesystem paths, and non-reentrant state mutations.",
