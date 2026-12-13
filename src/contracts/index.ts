@@ -1,6 +1,27 @@
 import { z } from "zod";
 
 export const SCHEMA_VERSION = "1.0" as const;
+export const ENGINE_VERSION = "0.1.0" as const;
+export const POLICY_VERSION = "1.0" as const;
+export const PROMPT_VERSION = "1.0" as const;
+
+export const EffectiveVersionsSchema = z.object({
+  engineVersion: z.string().min(1).default(ENGINE_VERSION),
+  policyVersion: z.string().min(1).default(POLICY_VERSION),
+  promptVersion: z.string().min(1).default(PROMPT_VERSION),
+  model: z.string().min(1).optional(),
+  provider: z.string().min(1).optional(),
+});
+export type EffectiveVersions = z.infer<typeof EffectiveVersionsSchema>;
+
+export const OrphanAttemptRecordSchema = z.object({
+  taskId: z.string().min(1),
+  attempt: z.number().int().positive(),
+  attemptDir: z.string().min(1),
+  reason: z.string().min(1),
+  reconciledAt: z.string().min(1),
+});
+export type OrphanAttemptRecord = z.infer<typeof OrphanAttemptRecordSchema>;
 
 export const EXPECTED_WORKER_TOOLS = [
   "review_context",
@@ -290,6 +311,8 @@ export type DiffFileEntry = z.infer<typeof DiffFileEntrySchema>;
 export const ParsedDiffSchema = z.object({
   files: z.array(DiffFileEntrySchema),
   anchors: z.array(DiffAnchorSchema),
+  diffText: z.string().optional(),
+  anchoredDiff: z.string().optional(),
 });
 export type ParsedDiff = z.infer<typeof ParsedDiffSchema>;
 
@@ -587,15 +610,21 @@ export const RunManifestSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
   runId: z.string().min(1),
   status: z.enum(["running", "complete", "incomplete", "canceled", "failed"]),
+  runKind: z.enum(["review", "reverify"]).optional(),
+  parentRunId: z.string().min(1).optional(),
+  linkedFromRunId: z.string().min(1).optional(),
   repoRoot: z.string().min(1),
   runDir: z.string().min(1),
+  target: ReviewTargetSchema.optional(),
   snapshot: SnapshotInfoSchema,
+  versions: EffectiveVersionsSchema.optional(),
   startedAt: z.string().min(1),
   finishedAt: z.string().optional(),
   usage: TokenUsageSchema,
   peakConcurrency: z.number().int().nonnegative(),
   ceilings: PilotCeilingsSchema.optional(),
   launchCounts: LaunchCountsSchema.optional(),
+  reconciledOrphans: z.array(OrphanAttemptRecordSchema).optional(),
   errors: z.array(z.string()),
 });
 export type RunManifest = z.infer<typeof RunManifestSchema>;

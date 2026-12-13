@@ -3,13 +3,17 @@ import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import {
   DEFAULT_PILOT_CEILINGS,
+  ENGINE_VERSION,
   EXPECTED_WORKER_TOOLS,
+  POLICY_VERSION,
+  PROMPT_VERSION,
   SCHEMA_VERSION,
   type Candidate,
   type CandidateDecision,
   type CandidateVerdictsRecord,
   type ContextPacket,
   type CoverageReport,
+  type EffectiveVersions,
   type InvestigatorSubmission,
   type PilotCeilings,
   type ReviewPlan,
@@ -51,7 +55,12 @@ import {
   type FilePlanningEvidence,
   type PlanningLimits,
 } from "../../engine/index.js";
-import { writeJsonAtomic } from "../../reporters/json-reporter.js";
+import {
+  renderHtmlReport,
+  renderMarkdownReport,
+  writeJsonAtomic,
+  writeTextAtomic,
+} from "../../reporters/index.js";
 import { TrustedResultAcceptor } from "./acceptance.js";
 import { LocalConcurrencyPool, PoolCeilingError } from "./pool.js";
 import type { WorkerProcessAdapter } from "./types.js";
@@ -62,6 +71,7 @@ export interface LocalReviewRunOptions {
   runId?: string;
   target?: ReviewTarget;
   baseRef?: string;
+  versions?: Partial<EffectiveVersions>;
   maxConcurrency?: number;
   workerTimeoutMs?: number;
   ceilings?: Partial<PilotCeilings>;
@@ -78,6 +88,8 @@ export interface LocalReviewRunOutcome {
   runId: string;
   runDir: string;
   reportPath: string;
+  markdownPath: string;
+  htmlPath: string;
   manifestPath: string;
   coveragePath: string;
   planPath: string;
@@ -89,6 +101,18 @@ export interface LocalReviewRunOutcome {
   plan: ReviewPlan;
   contextPackets: Record<string, ContextPacket>;
   workerResults: WorkerProcessResult[];
+}
+
+export function resolveEffectiveVersions(
+  versions?: Partial<EffectiveVersions>,
+): EffectiveVersions {
+  return {
+    engineVersion: versions?.engineVersion ?? ENGINE_VERSION,
+    policyVersion: versions?.policyVersion ?? POLICY_VERSION,
+    promptVersion: versions?.promptVersion ?? PROMPT_VERSION,
+    ...(versions?.model ? { model: versions.model } : {}),
+    ...(versions?.provider ? { provider: versions.provider } : {}),
+  };
 }
 
 export function generateRunId(): string {
@@ -146,10 +170,16 @@ export async function runLocalReview(
   const runDir = path.join(outputRoot, runId);
   const manifestPath = path.join(runDir, "manifest.json");
   const reportPath = path.join(runDir, "review.json");
+  const markdownPath = path.join(runDir, "review.md");
+  const htmlPath = path.join(runDir, "review.html");
   const coveragePath = path.join(runDir, "coverage.json");
   const planPath = path.join(runDir, "plan.json");
   const verdictsPath = path.join(runDir, "verdicts.json");
   const decisionsPath = path.join(runDir, "decisions.json");
+  const effectiveVersions = resolveEffectiveVersions(options.versions);
+  const resolvedTarget: ReviewTarget =
+    options.target ??
+    (options.baseRef ? { kind: "base", baseRef: options.baseRef } : { kind: "working" });
 
   await mkdir(runDir, { recursive: true });
 
@@ -233,6 +263,8 @@ export async function runLocalReview(
     await writeJsonAtomic(path.join(runDir, "diff.json"), {
       files: snapshot.parsedDiff.files,
       anchors: snapshot.parsedDiff.anchors,
+      diffText: snapshot.diffText,
+      anchoredDiff: snapshot.parsedDiff.anchoredDiff,
     });
 
     // Read changed non-binary file contents once for coverage header checks & planning evidence
@@ -321,9 +353,12 @@ export async function runLocalReview(
       schemaVersion: SCHEMA_VERSION,
       runId,
       status: "running",
+      runKind: "review",
       repoRoot: options.repoRoot,
       runDir,
+      target: resolvedTarget,
       snapshot: snapshot.info,
+      versions: effectiveVersions,
       startedAt,
       usage: emptyTokenUsage(),
       peakConcurrency: 0,
@@ -1012,7 +1047,33 @@ export async function runLocalReview(
       errors,
     };
 
+    const markdownContent = renderMarkdownReport({
+      report,
+      coverage,
+      diff: {
+        files: snapshot.parsedDiff.files,
+        anchors: snapshot.parsedDiff.anchors,
+        diffText: snapshot.diffText,
+        anchoredDiff: snapshot.parsedDiff.anchoredDiff,
+      },
+      plan,
+    });
+    const htmlContent = renderHtmlReport({
+      report,
+      coverage,
+      diff: {
+        files: snapshot.parsedDiff.files,
+        anchors: snapshot.parsedDiff.anchors,
+        diffText: snapshot.diffText,
+        anchoredDiff: snapshot.parsedDiff.anchoredDiff,
+      },
+      diffText: snapshot.diffText,
+      plan,
+    });
+
     await writeJsonAtomic(reportPath, report);
+    await writeTextAtomic(markdownPath, markdownContent);
+    await writeTextAtomic(htmlPath, htmlContent);
     await writeJsonAtomic(manifestPath, finalManifest);
     emitProgress();
 
@@ -1020,6 +1081,8 @@ export async function runLocalReview(
       runId,
       runDir,
       reportPath,
+      markdownPath,
+      htmlPath,
       manifestPath,
       coveragePath,
       planPath,

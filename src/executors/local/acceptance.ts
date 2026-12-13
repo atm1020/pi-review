@@ -94,6 +94,11 @@ export class TrustedResultAcceptor {
     return this.acceptedTasks.get(taskId);
   }
 
+  markAlreadyAccepted(taskId: string, acceptedPath: string): void {
+    this.acceptedTasks.set(taskId, acceptedPath);
+    this.closedTasks.add(taskId);
+  }
+
   private async getRevisionRealRoot(revision: "base" | "target"): Promise<string> {
     const cached = this.realRootCache.get(revision);
     if (cached) return cached;
