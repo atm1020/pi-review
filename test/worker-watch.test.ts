@@ -316,5 +316,46 @@ describe("WorkerWatchStore & ReviewWatchComponent", () => {
     });
     expect(notices[0]).toContain(outcome.runId);
     expect(notices[0]).toContain("inv-01-correctness");
+
+    // Verify pre-launch plan confirmation asks before spinning up agents and respects Cancel / Change model
+    let adapterCalls = 0;
+    const gatedCommands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+    createReviewCoordinatorExtension({
+      createAdapter: () => ({
+        async runTask() {
+          adapterCalls += 1;
+          throw new Error("should not run when canceled");
+        },
+      }),
+    })({
+      registerCommand(name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) {
+        gatedCommands.set(name, def);
+      },
+      on() {},
+    } as never);
+
+    const previewNotices: string[] = [];
+    const selectPrompts: string[] = [];
+    await gatedCommands.get("review")!.handler("--model gpt-6.2-sol", {
+      cwd: repoDir,
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        notify(msg: string) {
+          previewNotices.push(msg);
+        },
+        setStatus() {},
+        setWidget() {},
+        async select(title: string, opts: string[]) {
+          selectPrompts.push(title);
+          return opts[opts.length - 1]; // Cancel
+        },
+      },
+    });
+
+    expect(adapterCalls).toBe(0);
+    expect(selectPrompts[0]).toContain("openai-codex/gpt-6.2-sol");
+    expect(previewNotices.some((n) => n.includes("inv-01-correctness [correctness] -> openai-codex/gpt-6.2-sol"))).toBe(true);
+    expect(previewNotices.some((n) => n.includes("canceled before launching"))).toBe(true);
   });
 });

@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import {
   DEFAULT_PILOT_CEILINGS,
@@ -1106,5 +1107,106 @@ export async function runLocalReview(
   } finally {
     clearTimeout(runTimeoutTimer);
     options.signal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+export interface PreviewReviewPlanResult {
+  snapshotKind: ReviewTarget["kind"];
+  changedFiles: string[];
+  localEditsExcluded: boolean;
+  coverage: CoverageReport;
+  plan: ReviewPlan;
+}
+
+/**
+ * Computes the deterministic coverage report and planned investigation tasks
+ * with ZERO model calls so interactive callers can confirm agents and models
+ * before spinning up any worker processes.
+ */
+export async function previewLocalReviewPlan(options: {
+  repoRoot: string;
+  target?: ReviewTarget;
+  baseRef?: string;
+  planningLimits?: Partial<PlanningLimits>;
+  maxDiscoveryTasks?: number;
+}): Promise<PreviewReviewPlanResult> {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "pi-review-preview-"));
+  try {
+    const snapshot = await freezeGitSnapshot({
+      repoRoot: options.repoRoot,
+      runDir: tempDir,
+      target: options.target,
+      baseRef: options.baseRef,
+    });
+
+    const targetContents = new Map<string, string>();
+    for (const fileEntry of snapshot.parsedDiff.files) {
+      const canonical = fileEntry.newPath || fileEntry.oldPath;
+      if (!canonical || fileEntry.status === "deleted" || fileEntry.isBinary || fileEntry.isSubmodule) {
+        continue;
+      }
+      try {
+        targetContents.set(
+          canonical,
+          await readFile(path.join(snapshot.targetDir, canonical), "utf8"),
+        );
+      } catch {
+        // Ignore missing
+      }
+    }
+
+    const coverage = classifyChangedFiles({
+      snapshotId: snapshot.info.id,
+      parsedDiff: snapshot.parsedDiff,
+      fileContents: targetContents,
+    });
+
+    const lineCounts = new Map<string, number>();
+    for (const disp of coverage.files) {
+      lineCounts.set(disp.path, disp.addedLines + disp.deletedLines);
+    }
+
+    const targetFileSet = new Set(snapshot.allTargetFiles);
+    const evidenceByFile = new Map<string, FilePlanningEvidence>();
+    for (const eligiblePath of coverage.eligibleFiles) {
+      const source = targetContents.get(eligiblePath) ?? "";
+      const symbols = extractSymbolsFromSource(eligiblePath, source);
+      const specifiers = extractImportSpecifiers(source);
+      const imports: string[] = [];
+      for (const spec of specifiers) {
+        const resolved = resolveRelativeImport(eligiblePath, spec, targetFileSet);
+        if (resolved && !imports.includes(resolved)) {
+          imports.push(resolved);
+        }
+      }
+      evidenceByFile.set(eligiblePath, {
+        path: eligiblePath,
+        changedLines: lineCounts.get(eligiblePath) ?? 0,
+        symbols,
+        contentSample: source.slice(0, 4000),
+        imports,
+      });
+    }
+
+    const plan = planReview({
+      coverage,
+      evidenceByFile,
+      limits: {
+        ...options.planningLimits,
+        ...(options.maxDiscoveryTasks !== undefined
+          ? { maxDiscoveryTasks: options.maxDiscoveryTasks }
+          : {}),
+      },
+    });
+
+    return {
+      snapshotKind: snapshot.info.kind,
+      changedFiles: snapshot.info.changedFiles,
+      localEditsExcluded: snapshot.info.localEditsExcluded,
+      coverage,
+      plan,
+    };
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }

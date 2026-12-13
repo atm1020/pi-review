@@ -15,6 +15,7 @@ import {
   reverifyLocalReview,
 } from "../executors/local/resume.js";
 import {
+  previewLocalReviewPlan,
   runLocalReview,
   type LocalReviewRunOutcome,
 } from "../executors/local/runner.js";
@@ -30,6 +31,8 @@ import {
   type ExportFormat,
 } from "../reporters/index.js";
 import {
+  formatModelLabel,
+  formatPlanPreviewSummary,
   renderLiveReviewWidget,
   renderWatchTextSummary,
   ReviewWatchComponent,
@@ -50,6 +53,7 @@ export interface ParsedReviewArgs {
   maxConcurrency?: number;
   useNono?: boolean;
   outputDir?: string;
+  yes?: boolean;
   error?: string;
 }
 
@@ -109,6 +113,8 @@ export function parseReviewCommandArgs(rawArgs: string): ParsedReviewArgs {
       i += 1;
     } else if (token === "--use-nono") {
       parsed.useNono = true;
+    } else if (token === "--yes" || token === "-y") {
+      parsed.yes = true;
     } else {
       return { error: `Unknown argument: ${token}` };
     }
@@ -218,11 +224,15 @@ function updateLiveWidget(
   ui.setWidget("pi-review", renderLiveReviewWidget(state.watchStore, state.progress));
 }
 
-function formatProgressLine(p: ReviewProgressSnapshot): string {
+function formatProgressLine(
+  p: ReviewProgressSnapshot,
+  modelLabel?: string,
+): string {
   const secs = (p.elapsedMs / 1000).toFixed(1);
   const roles = p.activeRoles.length > 0 ? p.activeRoles.join(",") : "idle";
   const errSuffix = p.errors.length > 0 ? ` | errors:${p.errors.length}` : "";
-  return `review[${p.runId}] ${p.phase} ${p.completedTasks}/${p.totalTasks} active:${p.activeCount}(${roles}) tokens:${p.usage.totalTokens} ${secs}s${errSuffix}`;
+  const modelPart = modelLabel ? ` [${modelLabel}]` : "";
+  return `review[${p.runId}]${modelPart} ${p.phase} ${p.completedTasks}/${p.totalTasks} active:${p.activeCount}(${roles}) tokens:${p.usage.totalTokens} ${secs}s${errSuffix}`;
 }
 
 function parseSimpleFlags(rawArgs: string): {
@@ -317,32 +327,17 @@ export function createReviewCoordinatorExtension(
         }
 
         const controller = new AbortController();
-        const effectiveProvider =
+        let effectiveProvider =
           parsed.provider ??
           process.env.PI_REVIEW_PROVIDER ??
           ctx.model?.provider ??
           "openai-codex";
-        const effectiveModel =
+        let effectiveModel =
           parsed.model ?? process.env.PI_REVIEW_MODEL ?? ctx.model?.id;
         const outputRoot = parsed.outputDir
           ? resolveOutputRoot(ctx.cwd, parsed.outputDir)
           : undefined;
-
-        const adapter = makeAdapter({
-          model: effectiveModel,
-          provider: effectiveProvider,
-          useNono: parsed.useNono ?? false,
-        });
-
-        const watchStore = new WorkerWatchStore("active");
-        const state: ActiveRunState = {
-          controller,
-          progress: null,
-          watchStore,
-          promise: Promise.resolve(),
-        };
-        activeRun = state;
-        lastWatchStore = watchStore;
+        const maxConcurrency = parsed.maxConcurrency ?? 4;
 
         const targetLabel =
           parsed.target?.kind === "base"
@@ -353,10 +348,114 @@ export function createReviewCoordinatorExtension(
                 ? `for commit ${parsed.target.rev}`
                 : "(working tree)";
 
-        ctx.ui.setStatus("pi-review", "review: starting...");
+        // Before spinning up any agents in interactive Pi UI, compute the deterministic plan
+        // (0 model calls) and ask the user to confirm the planned agents & model.
+        if (
+          ctx.hasUI &&
+          !parsed.yes &&
+          typeof ctx.ui.select === "function"
+        ) {
+          ctx.ui.setStatus("pi-review", "review: planning agents...");
+          let preview;
+          try {
+            preview = await previewLocalReviewPlan({
+              repoRoot: ctx.cwd,
+              target: parsed.target,
+            });
+          } catch (err: unknown) {
+            ctx.ui.setStatus("pi-review", undefined);
+            const message = err instanceof Error ? err.message : String(err);
+            ctx.ui.notify(`Could not plan review: ${message}`, "error");
+            return;
+          }
+          ctx.ui.setStatus("pi-review", undefined);
+
+          if (preview.plan.tasks.length === 0) {
+            ctx.ui.notify(
+              `No eligible changes to review ${targetLabel} (${preview.coverage.counts.excluded} excluded, ${preview.coverage.counts.unsupported} unsupported).`,
+              "info",
+            );
+            return;
+          }
+
+          let confirmed = false;
+          while (!confirmed) {
+            const currentModelLabel = formatModelLabel(
+              effectiveProvider,
+              effectiveModel,
+            );
+            ctx.ui.notify(
+              formatPlanPreviewSummary({
+                targetLabel,
+                modelLabel: currentModelLabel,
+                concurrency: maxConcurrency,
+                coverage: preview.coverage,
+                plan: preview.plan,
+                localEditsExcluded: preview.localEditsExcluded,
+              }),
+              "info",
+            );
+
+            const startOpt = `Start ${preview.plan.tasks.length} investigator(s) with ${currentModelLabel}`;
+            const changeOpt = `Change provider/model (currently ${currentModelLabel})`;
+            const cancelOpt = "Cancel";
+
+            const choice = await ctx.ui.select(
+              `Launch ${preview.plan.tasks.length} planned review agent(s) with ${currentModelLabel}?`,
+              [startOpt, changeOpt, cancelOpt],
+            );
+
+            if (!choice || choice === cancelOpt) {
+              ctx.ui.notify("Review canceled before launching any agents.", "info");
+              return;
+            }
+            if (choice === changeOpt) {
+              if (typeof ctx.ui.input === "function") {
+                const entered = await ctx.ui.input(
+                  "Enter provider/model (e.g. openai-codex/gpt-5.6-luna or xai/grok-4):",
+                  currentModelLabel,
+                );
+                if (entered && entered.trim().length > 0) {
+                  const trimmed = entered.trim();
+                  const slashIdx = trimmed.indexOf("/");
+                  if (slashIdx > 0) {
+                    effectiveProvider = trimmed.slice(0, slashIdx);
+                    effectiveModel = trimmed.slice(slashIdx + 1);
+                  } else {
+                    effectiveModel = trimmed;
+                  }
+                }
+              }
+              continue;
+            }
+            confirmed = true;
+          }
+        }
+
+        const adapter = makeAdapter({
+          model: effectiveModel,
+          provider: effectiveProvider,
+          useNono: parsed.useNono ?? false,
+        });
+
+        const watchStore = new WorkerWatchStore("active", {
+          provider: effectiveProvider,
+          model: effectiveModel,
+        });
+        const runModelLabel = formatModelLabel(effectiveProvider, effectiveModel);
+        const state: ActiveRunState = {
+          controller,
+          progress: null,
+          watchStore,
+          promise: Promise.resolve(),
+        };
+        activeRun = state;
+        lastWatchStore = watchStore;
+
+        ctx.ui.setStatus("pi-review", `review [${runModelLabel}]: starting...`);
         updateLiveWidget(ctx, state);
         ctx.ui.notify(
-          `Started local code review ${targetLabel}. Parent session remains interactive (use /review-watch to inspect live investigators & validators).`,
+          `Started local code review ${targetLabel} with ${runModelLabel}. Parent session remains interactive (use /review-watch to inspect live investigators & validators).`,
           "info",
         );
 
@@ -368,12 +467,12 @@ export function createReviewCoordinatorExtension(
             ...(effectiveModel ? { model: effectiveModel } : {}),
             ...(effectiveProvider ? { provider: effectiveProvider } : {}),
           },
-          maxConcurrency: parsed.maxConcurrency ?? 4,
+          maxConcurrency,
           adapter,
           signal: controller.signal,
           onProgress: (progress) => {
             state.progress = progress;
-            ctx.ui.setStatus("pi-review", formatProgressLine(progress));
+            ctx.ui.setStatus("pi-review", formatProgressLine(progress, runModelLabel));
             updateLiveWidget(ctx, state);
           },
           onWorkerEvent: (ev) => {
@@ -694,7 +793,14 @@ export function createReviewCoordinatorExtension(
         });
 
         const controller = new AbortController();
-        const watchStore = new WorkerWatchStore(runId);
+        const watchStore = new WorkerWatchStore(runId, {
+          provider: typeof providerFlag === "string" ? providerFlag : undefined,
+          model: typeof modelFlag === "string" ? modelFlag : undefined,
+        });
+        const runModelLabel = formatModelLabel(
+          typeof providerFlag === "string" ? providerFlag : undefined,
+          typeof modelFlag === "string" ? modelFlag : undefined,
+        );
         const state: ActiveRunState = {
           controller,
           progress: null,
@@ -727,7 +833,7 @@ export function createReviewCoordinatorExtension(
           signal: controller.signal,
           onProgress: (progress) => {
             state.progress = progress;
-            ctx.ui.setStatus("pi-review", formatProgressLine(progress));
+            ctx.ui.setStatus("pi-review", formatProgressLine(progress, runModelLabel));
             updateLiveWidget(ctx, state);
           },
           onWorkerEvent: (ev) => {
@@ -835,7 +941,11 @@ export function createReviewCoordinatorExtension(
         });
 
         const controller = new AbortController();
-        const watchStore = new WorkerWatchStore(`verify-${runId}`);
+        const watchStore = new WorkerWatchStore(`verify-${runId}`, {
+          provider: effectiveProvider,
+          model: effectiveModel,
+        });
+        const runModelLabel = formatModelLabel(effectiveProvider, effectiveModel);
         const state: ActiveRunState = {
           controller,
           progress: null,
@@ -864,7 +974,7 @@ export function createReviewCoordinatorExtension(
           signal: controller.signal,
           onProgress: (progress) => {
             state.progress = progress;
-            ctx.ui.setStatus("pi-review", formatProgressLine(progress));
+            ctx.ui.setStatus("pi-review", formatProgressLine(progress, runModelLabel));
             updateLiveWidget(ctx, state);
           },
           onWorkerEvent: (ev) => {

@@ -49,6 +49,8 @@ export interface WatchedWorkerState {
   attempt: number;
   status: WatchedWorkerStatus;
   pid?: number;
+  provider?: string;
+  model?: string;
   scopes: string[];
   candidateId?: string;
   activeTool?: string;
@@ -159,14 +161,23 @@ export class WorkerWatchStore {
   private readonly maxToolCalls: number;
   private toolSeq = 0;
   readonly runId: string;
+  readonly defaultProvider?: string;
+  readonly defaultModel?: string;
 
   constructor(
     runId: string,
-    options?: { maxLogEntries?: number; maxToolCalls?: number },
+    options?: {
+      maxLogEntries?: number;
+      maxToolCalls?: number;
+      provider?: string;
+      model?: string;
+    },
   ) {
     this.runId = runId;
     this.maxLogEntries = options?.maxLogEntries ?? DEFAULT_MAX_LOG_ENTRIES;
     this.maxToolCalls = options?.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS;
+    this.defaultProvider = options?.provider;
+    this.defaultModel = options?.model;
   }
 
   subscribe(listener: WatchStoreListener): () => void {
@@ -190,6 +201,8 @@ export class WorkerWatchStore {
         role,
         attempt,
         status: "queued",
+        provider: this.defaultProvider,
+        model: this.defaultModel,
         scopes: [],
         usage: emptyTokenUsage(),
         toolCalls: [],
@@ -428,9 +441,19 @@ export class WorkerWatchStore {
       return;
     }
 
-    if (type === "message_end" && typeof ev.message === "object" && ev.message !== null) {
+    if (
+      (type === "message_start" || type === "message_end") &&
+      typeof ev.message === "object" &&
+      ev.message !== null
+    ) {
       const msg = ev.message as Record<string, unknown>;
-      if (msg.stopReason === "error") {
+      if (typeof msg.provider === "string" && msg.provider.length > 0) {
+        worker.provider = msg.provider;
+      }
+      if (typeof msg.model === "string" && msg.model.length > 0) {
+        worker.model = msg.model;
+      }
+      if (type === "message_end" && msg.stopReason === "error") {
         const errMsg =
           typeof msg.errorMessage === "string" && msg.errorMessage.trim().length > 0
             ? msg.errorMessage.trim()
@@ -496,9 +519,15 @@ async function readJsonSafe<T>(filePath: string): Promise<T | null> {
  * (`.review/runs/<run-id>/tasks/<task-id>/attempt-<n>/`).
  */
 export async function loadWatchStoreFromRunDir(runDir: string): Promise<WorkerWatchStore> {
-  const manifest = await readJsonSafe<{ runId?: string }>(path.join(runDir, "manifest.json"));
+  const manifest = await readJsonSafe<{
+    runId?: string;
+    versions?: { provider?: string; model?: string };
+  }>(path.join(runDir, "manifest.json"));
   const runId = manifest?.runId ?? path.basename(runDir);
-  const store = new WorkerWatchStore(runId);
+  const store = new WorkerWatchStore(runId, {
+    provider: manifest?.versions?.provider,
+    model: manifest?.versions?.model,
+  });
 
   const tasksDir = path.join(runDir, "tasks");
   let taskEntries: string[];

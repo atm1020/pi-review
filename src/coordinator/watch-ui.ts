@@ -1,7 +1,13 @@
-import type { ReviewProgressSnapshot, TokenUsage } from "../contracts/index.js";
+import type {
+  CoverageReport,
+  ReviewPlan,
+  ReviewProgressSnapshot,
+  TokenUsage,
+} from "../contracts/index.js";
 import type {
   WatchedWorkerState,
   WatchedWorkerStatus,
+  WatchLogKind,
   WatchToolCallRecord,
   WorkerWatchStore,
 } from "../executors/local/worker-watch.js";
@@ -27,6 +33,64 @@ export interface ReviewWatchComponentOptions {
   onClose: () => void;
 }
 
+const ANSI = {
+  reset: "\x1b[0m",
+  bold: "\x1b[1m",
+  dim: "\x1b[2m",
+  cyan: "\x1b[36m",
+  brightCyan: "\x1b[96m",
+  green: "\x1b[32m",
+  yellow: "\x1b[33m",
+  red: "\x1b[31m",
+  magenta: "\x1b[35m",
+  blue: "\x1b[34m",
+  gray: "\x1b[90m",
+  bgCyanBlack: "\x1b[46;30;1m",
+} as const;
+
+type ColorRole =
+  | "accent"
+  | "model"
+  | "running"
+  | "success"
+  | "error"
+  | "warning"
+  | "tool"
+  | "muted"
+  | "activeTab";
+
+function colorize(
+  role: ColorRole,
+  text: string,
+  theme?: WatchThemeLike,
+): string {
+  if (!text) return "";
+  switch (role) {
+    case "accent":
+      return theme?.fg ? theme.fg("accent", text) : `${ANSI.brightCyan}${text}${ANSI.reset}`;
+    case "model":
+      return `${ANSI.magenta}${text}${ANSI.reset}`;
+    case "running":
+      return `${ANSI.yellow}${text}${ANSI.reset}`;
+    case "success":
+      return theme?.fg ? theme.fg("success", text) : `${ANSI.green}${text}${ANSI.reset}`;
+    case "error":
+      return theme?.fg ? theme.fg("error", text) : `${ANSI.red}${text}${ANSI.reset}`;
+    case "warning":
+      return theme?.fg ? theme.fg("warning", text) : `${ANSI.yellow}${text}${ANSI.reset}`;
+    case "tool":
+      return `${ANSI.cyan}${text}${ANSI.reset}`;
+    case "muted":
+      return theme?.fg ? theme.fg("muted", text) : `${ANSI.gray}${text}${ANSI.reset}`;
+    case "activeTab":
+      return `${ANSI.bgCyanBlack} ${text} ${ANSI.reset}`;
+  }
+}
+
+function boldText(text: string, theme?: WatchThemeLike): string {
+  return theme?.bold ? theme.bold(text) : `${ANSI.bold}${text}${ANSI.reset}`;
+}
+
 function statusIcon(status: WatchedWorkerStatus): string {
   switch (status) {
     case "running":
@@ -43,6 +107,23 @@ function statusIcon(status: WatchedWorkerStatus): string {
   }
 }
 
+function coloredStatusIcon(status: WatchedWorkerStatus, theme?: WatchThemeLike): string {
+  const icon = statusIcon(status);
+  switch (status) {
+    case "running":
+      return colorize("running", icon, theme);
+    case "succeeded":
+      return colorize("success", icon, theme);
+    case "failed":
+    case "invalid_submission":
+      return colorize("error", icon, theme);
+    case "aborted":
+      return colorize("warning", icon, theme);
+    default:
+      return colorize("muted", icon, theme);
+  }
+}
+
 function toolStatusIcon(status: WatchToolCallRecord["status"]): string {
   switch (status) {
     case "running":
@@ -52,6 +133,23 @@ function toolStatusIcon(status: WatchToolCallRecord["status"]): string {
     case "error":
       return "✗";
   }
+}
+
+function coloredToolStatusIcon(
+  status: WatchToolCallRecord["status"],
+  theme?: WatchThemeLike,
+): string {
+  const icon = toolStatusIcon(status);
+  if (status === "running") return colorize("running", icon, theme);
+  if (status === "ok") return colorize("success", icon, theme);
+  return colorize("error", icon, theme);
+}
+
+export function formatModelLabel(provider?: string, model?: string): string {
+  if (provider && model) return `${provider}/${model}`;
+  if (model) return model;
+  if (provider) return `${provider}/default`;
+  return "default-model";
 }
 
 export function formatTokensCompact(n: number): string {
@@ -90,14 +188,51 @@ function formatToolDuration(tc: WatchToolCallRecord, now = Date.now()): string {
     : `${tc.durationMs}ms`;
 }
 
-function truncate(line: string, width: number): string {
+function truncatePlain(line: string, width: number): string {
   if (width <= 0) return "";
   if (line.length <= width) return line;
   if (width <= 3) return line.slice(0, width);
   return `${line.slice(0, width - 1)}…`;
 }
 
-function formatLogPrefix(kind: WatchedWorkerState["logs"][number]["kind"]): string {
+/**
+ * ANSI-safe truncation: counts only visible characters and appends a reset
+ * code if truncation occurred after an ANSI sequence.
+ */
+function truncateAnsi(line: string, maxVisibleWidth: number): string {
+  if (maxVisibleWidth <= 0) return "";
+  let visible = 0;
+  let i = 0;
+  let hasAnsi = false;
+  let out = "";
+
+  while (i < line.length) {
+    if (line[i] === "\x1b" && line[i + 1] === "[") {
+      const mIdx = line.indexOf("m", i + 2);
+      if (mIdx !== -1) {
+        out += line.slice(i, mIdx + 1);
+        hasAnsi = true;
+        i = mIdx + 1;
+        continue;
+      }
+    }
+    if (visible >= maxVisibleWidth - 1) {
+      // Check if there are any remaining visible chars beyond this one
+      const restPlain = line.slice(i).replace(/\x1b\[[0-9;]*m/g, "");
+      if (restPlain.length > 1) {
+        out += "…";
+        if (hasAnsi) out += ANSI.reset;
+        return out;
+      }
+    }
+    out += line[i];
+    visible += 1;
+    i += 1;
+  }
+  return out;
+}
+
+function formatLogPrefix(kind: WatchLogKind): string {
   switch (kind) {
     case "lifecycle":
       return "[sys]  ";
@@ -118,12 +253,52 @@ function formatLogPrefix(kind: WatchedWorkerState["logs"][number]["kind"]): stri
   }
 }
 
-function formatToolRow(tc: WatchToolCallRecord, idx: number, now = Date.now()): string {
+function colorLogLine(
+  kind: WatchLogKind,
+  text: string,
+  width: number,
+  theme?: WatchThemeLike,
+): string {
+  const plain = truncatePlain(`${formatLogPrefix(kind)}${text}`, width);
+  switch (kind) {
+    case "tool_start":
+      return colorize("tool", plain, theme);
+    case "tool_end":
+    case "submission":
+      return colorize("success", plain, theme);
+    case "error":
+    case "stderr":
+      return colorize("error", plain, theme);
+    case "thinking":
+    case "lifecycle":
+      return colorize("muted", plain, theme);
+    default:
+      return plain;
+  }
+}
+
+function formatToolRowPlain(tc: WatchToolCallRecord, idx: number, now = Date.now()): string {
   const num = String(idx + 1).padStart(2, " ");
   const icon = toolStatusIcon(tc.status);
   const dur = formatToolDuration(tc, now);
   const args = tc.argsSummary ? `(${tc.argsSummary})` : "()";
   return `  ${num}. ${icon} ${tc.toolName}${args}${dur ? `  [${dur}]` : ""}`;
+}
+
+function formatToolRowColored(
+  tc: WatchToolCallRecord,
+  idx: number,
+  width: number,
+  now = Date.now(),
+  theme?: WatchThemeLike,
+): string {
+  const num = colorize("muted", `${String(idx + 1).padStart(2, " ")}.`, theme);
+  const icon = coloredToolStatusIcon(tc.status, theme);
+  const name = colorize("tool", tc.toolName, theme);
+  const args = tc.argsSummary ? `(${tc.argsSummary})` : "()";
+  const dur = formatToolDuration(tc, now);
+  const durPart = dur ? `  ${colorize("muted", `[${dur}]`, theme)}` : "";
+  return truncateAnsi(`  ${num} ${icon} ${name}${args}${durPart}`, width);
 }
 
 export class ReviewWatchComponent {
@@ -171,14 +346,6 @@ export class ReviewWatchComponent {
     return this.followTail;
   }
 
-  private style(color: string, text: string): string {
-    return this.options.theme?.fg ? this.options.theme.fg(color, text) : text;
-  }
-
-  private bold(text: string): string {
-    return this.options.theme?.bold ? this.options.theme.bold(text) : text;
-  }
-
   private viewportHeight(): number {
     const termRows = this.options.tui?.terminal?.rows ?? 34;
     return Math.max(10, Math.min(28, termRows - 11));
@@ -186,7 +353,8 @@ export class ReviewWatchComponent {
 
   render(width: number): string[] {
     const safeWidth = Math.max(48, width);
-    const divider = "─".repeat(Math.min(safeWidth, 120));
+    const theme = this.options.theme;
+    const divider = colorize("muted", "─".repeat(Math.min(safeWidth, 120)), theme);
     const now = Date.now();
     const allWorkers = this.options.store.listWorkers("all");
     const workers = this.options.store.listWorkers(this.roleFilter);
@@ -201,35 +369,53 @@ export class ReviewWatchComponent {
 
     const lines: string[] = [];
 
-    // 1. Run header + aggregate token & tool telemetry
-    const headerText = `pi-review watch [${this.options.store.runId}]  ● ${runningCount} active · ✓ ${doneCount} done${failedCount > 0 ? ` · ✗ ${failedCount} fail` : ""}  |  view:${this.viewMode}  filter:${this.roleFilter}  follow:${this.followTail ? "ON" : "OFF"}`;
-    lines.push(this.bold(this.style("accent", truncate(headerText, safeWidth))));
-    lines.push(
-      this.style(
-        "muted",
-        truncate(
-          `Run totals: ${formatTokenBreakdown(totalUsage)}  |  ${totalTools} tool call(s)`,
-          safeWidth,
-        ),
-      ),
+    // 1. Colored Run header + aggregate token & tool telemetry
+    const runModel = formatModelLabel(
+      this.options.store.defaultProvider,
+      this.options.store.defaultModel,
     );
+    const countsParts = [
+      colorize("running", `● ${runningCount} active`, theme),
+      colorize("success", `✓ ${doneCount} done`, theme),
+    ];
+    if (failedCount > 0) {
+      countsParts.push(colorize("error", `✗ ${failedCount} fail`, theme));
+    }
+
+    const title = boldText(colorize("accent", `pi-review watch [${this.options.store.runId}]`, theme), theme);
+    const flags = colorize(
+      "muted",
+      `view:${this.viewMode}  filter:${this.roleFilter}  follow:${this.followTail ? "ON" : "OFF"}`,
+      theme,
+    );
+    lines.push(truncateAnsi(`${title}  ${countsParts.join(" · ")}  |  ${flags}`, safeWidth));
+
+    const totalsLine = `${colorize("model", `Model: ${runModel}`, theme)}  |  Run totals: ${colorize("accent", formatTokenBreakdown(totalUsage), theme)}  |  ${colorize("tool", `${totalTools} tool call(s)`, theme)}`;
+    lines.push(truncateAnsi(totalsLine, safeWidth));
     lines.push(divider);
 
-    // 2. Worker tab strip with token & tool badges
+    // 2. Worker tab strip with active highlight + colored status & badges
     if (workers.length === 0) {
       lines.push(
-        truncate(
-          `No workers match filter "${this.roleFilter}" yet. Waiting for review tasks to start...`,
-          safeWidth,
+        colorize(
+          "muted",
+          truncatePlain(
+            `No workers match filter "${this.roleFilter}" yet. Waiting for review tasks to start...`,
+            safeWidth,
+          ),
+          theme,
         ),
       );
     } else {
       const tabs = workers.map((w, idx) => {
         const tok = formatTokensCompact(w.usage.totalTokens);
-        const label = `${idx + 1}:${statusIcon(w.status)} ${w.taskId} (${tok}·${w.toolCalls.length}⚙)`;
-        return idx === this.selectedIndex ? `[${label}]` : ` ${label} `;
+        const plainLabel = `${idx + 1}:${statusIcon(w.status)} ${w.taskId} (${tok}·${w.toolCalls.length}⚙)`;
+        if (idx === this.selectedIndex) {
+          return colorize("activeTab", plainLabel, theme);
+        }
+        return ` ${idx + 1}:${coloredStatusIcon(w.status, theme)} ${w.taskId} ${colorize("muted", `(${tok}·${w.toolCalls.length}⚙)`, theme)} `;
       });
-      lines.push(truncate(tabs.join(" "), safeWidth));
+      lines.push(truncateAnsi(tabs.join(" "), safeWidth));
     }
 
     lines.push(divider);
@@ -238,29 +424,35 @@ export class ReviewWatchComponent {
     const bodyHeight = this.viewportHeight();
 
     if (selected) {
+      const workerModel = formatModelLabel(
+        selected.provider ?? this.options.store.defaultProvider,
+        selected.model ?? this.options.store.defaultModel,
+      );
       const activeBadge = selected.activeTool
-        ? `  |  active: ▶ ${selected.activeTool}(${selected.activeToolArgs ?? ""})`
+        ? `  |  active: ${colorize("running", `▶ ${selected.activeTool}(${selected.activeToolArgs ?? ""})`, theme)}`
         : "";
-      const cardLine1 = `${statusIcon(selected.status)} ${selected.taskId}  [${selected.role}]  status:${selected.status}  time:${formatDuration(selected, now)}${activeBadge}`;
-      const cardLine2 = `Tokens: ${formatTokenBreakdown(selected.usage)}  |  Tools: ${selected.toolCalls.length} call(s)${selected.candidateId ? `  |  candidate:${selected.candidateId}` : ""}`;
+      const cardLine1 = `${coloredStatusIcon(selected.status, theme)} ${boldText(selected.taskId, theme)}  ${colorize("muted", `[${selected.role}]`, theme)}  ${colorize("model", `model:${workerModel}`, theme)}  status:${selected.status}  time:${formatDuration(selected, now)}${activeBadge}`;
+      const cardLine2 = `Tokens: ${colorize("accent", formatTokenBreakdown(selected.usage), theme)}  |  Tools: ${colorize("tool", `${selected.toolCalls.length} call(s)`, theme)}${selected.candidateId ? `  |  candidate:${selected.candidateId}` : ""}`;
 
-      lines.push(this.bold(truncate(cardLine1, safeWidth)));
-      lines.push(this.style("accent", truncate(cardLine2, safeWidth)));
+      lines.push(truncateAnsi(cardLine1, safeWidth));
+      lines.push(truncateAnsi(cardLine2, safeWidth));
 
       if (selected.scopes.length > 0) {
         lines.push(
-          this.style("muted", truncate(`Scopes: ${selected.scopes.join(", ")}`, safeWidth)),
+          colorize("muted", truncatePlain(`Scopes: ${selected.scopes.join(", ")}`, safeWidth), theme),
         );
       }
       if (selected.submissionSummary) {
         lines.push(
-          this.style("success", truncate(`Result: ${selected.submissionSummary}`, safeWidth)),
+          colorize("success", truncatePlain(`Result: ${selected.submissionSummary}`, safeWidth), theme),
         );
       }
 
-      const toolRows = selected.toolCalls.map((tc, i) => formatToolRow(tc, i, now));
-      const logRows = selected.logs.map(
-        (entry) => `${formatLogPrefix(entry.kind)}${entry.text}`,
+      const toolRows = selected.toolCalls.map((tc, i) =>
+        formatToolRowColored(tc, i, safeWidth, now, theme),
+      );
+      const logRows = selected.logs.map((entry) =>
+        colorLogLine(entry.kind, entry.text, safeWidth, theme),
       );
 
       let contentLines: string[] = [];
@@ -268,26 +460,25 @@ export class ReviewWatchComponent {
       if (this.viewMode === "tools") {
         contentLines =
           toolRows.length > 0
-            ? [this.bold("Tool Calls:"), ...toolRows]
-            : [this.bold("Tool Calls:"), "  (no tool calls yet)"];
+            ? [boldText(colorize("tool", `Tool Calls (${toolRows.length}):`, theme), theme), ...toolRows]
+            : [boldText(colorize("tool", "Tool Calls (0):", theme), theme), colorize("muted", "  (no tool calls yet)", theme)];
       } else if (this.viewMode === "log") {
         contentLines =
           logRows.length > 0
-            ? [this.bold("Activity Log:"), ...logRows]
-            : [this.bold("Activity Log:"), "  (no output yet)"];
+            ? [boldText("Activity Log:", theme), ...logRows]
+            : [boldText("Activity Log:", theme), colorize("muted", "  (no output yet)", theme)];
       } else {
-        // Split view: recent tool calls on top + scrollable activity log below
         const maxToolPanelRows = Math.max(3, Math.min(6, Math.floor(bodyHeight * 0.4)));
         const recentTools = toolRows.slice(-maxToolPanelRows);
-        lines.push(this.bold(truncate(`Tool Calls (${toolRows.length}):`, safeWidth)));
+        lines.push(boldText(colorize("tool", `Tool Calls (${toolRows.length}):`, theme), theme));
         if (recentTools.length === 0) {
-          lines.push(this.style("muted", truncate("  (no tool calls yet)", safeWidth)));
+          lines.push(colorize("muted", "  (no tool calls yet)", theme));
         } else {
           for (const row of recentTools) {
-            lines.push(truncate(row, safeWidth));
+            lines.push(row);
           }
         }
-        lines.push(this.style("muted", truncate("Activity Log:", safeWidth)));
+        lines.push(boldText(colorize("muted", "Activity Log:", theme), theme));
 
         const logHeight = Math.max(4, bodyHeight - recentTools.length - 3);
         const maxScroll = Math.max(0, logRows.length - logHeight);
@@ -299,10 +490,10 @@ export class ReviewWatchComponent {
 
         const visibleLogs = logRows.slice(this.scrollOffset, this.scrollOffset + logHeight);
         if (visibleLogs.length === 0) {
-          lines.push(this.style("muted", truncate("  (no output yet)", safeWidth)));
+          lines.push(colorize("muted", "  (no output yet)", theme));
         } else {
           for (const row of visibleLogs) {
-            lines.push(truncate(row, safeWidth));
+            lines.push(row);
           }
         }
         const pad = Math.max(0, logHeight - Math.max(1, visibleLogs.length));
@@ -320,7 +511,7 @@ export class ReviewWatchComponent {
         }
         const visible = contentLines.slice(this.scrollOffset, this.scrollOffset + bodyHeight);
         for (const row of visible) {
-          lines.push(truncate(row, safeWidth));
+          lines.push(row);
         }
         const pad = Math.max(0, bodyHeight - visible.length);
         for (let i = 0; i < pad; i += 1) {
@@ -336,12 +527,13 @@ export class ReviewWatchComponent {
     // 4. Footer keybindings
     lines.push(divider);
     lines.push(
-      this.style(
+      colorize(
         "muted",
-        truncate(
+        truncatePlain(
           "←/→/Tab: switch  1-9: jump  t: view(split/tools/log)  r: role filter  ↑/↓: scroll  f: follow  q/Esc: close",
           safeWidth,
         ),
+        theme,
       ),
     );
 
@@ -450,8 +642,8 @@ export class ReviewWatchComponent {
 }
 
 /**
- * Compact live widget lines shown above the Pi editor while a review is active,
- * displaying aggregate token usage, tool call counts, and each active worker's current tool.
+ * Colored live widget lines shown above the Pi editor while a review is active,
+ * displaying the active model, aggregate token usage, tool call counts, and each active worker.
  */
 export function renderLiveReviewWidget(
   store: WorkerWatchStore,
@@ -466,18 +658,23 @@ export function renderLiveReviewWidget(
   const totalTools = store.getTotalToolCalls();
 
   const phase = progress?.phase ?? "starting";
-  const done = progress?.completedTasks ?? workers.filter((w) => w.status === "succeeded").length;
+  const done =
+    progress?.completedTasks ?? workers.filter((w) => w.status === "succeeded").length;
   const total = progress?.totalTasks ?? workers.length;
   const secs = progress ? `${(progress.elapsedMs / 1000).toFixed(1)}s` : "0.0s";
+  const modelLabel = formatModelLabel(store.defaultProvider, store.defaultModel);
 
   const lines: string[] = [
-    truncate(
-      `pi-review [${progress?.runId ?? store.runId}] ${phase} ${done}/${total} · ${formatTokenBreakdown(totalUsage)} · ${totalTools} tool call(s) · ${secs}`,
+    truncateAnsi(
+      `${boldText(colorize("accent", `pi-review [${progress?.runId ?? store.runId}]`))} ${colorize("running", `${phase} ${done}/${total}`)} · ${colorize("model", modelLabel)} · ${colorize("muted", secs)}`,
+      maxWidth,
+    ),
+    truncateAnsi(
+      `  ${colorize("accent", formatTokenBreakdown(totalUsage))} · ${colorize("tool", `${totalTools} tool call(s)`)}`,
       maxWidth,
     ),
   ];
 
-  // Prioritize running workers first, then most recently updated
   const sorted = [...workers].sort((a, b) => {
     if (a.status === "running" && b.status !== "running") return -1;
     if (b.status === "running" && a.status !== "running") return 1;
@@ -487,26 +684,72 @@ export function renderLiveReviewWidget(
   for (const w of sorted.slice(0, maxWorkers)) {
     const lastTool = w.toolCalls[w.toolCalls.length - 1];
     const toolLabel = w.activeTool
-      ? `▶ ${w.activeTool}(${w.activeToolArgs ?? ""})`
+      ? colorize("running", `▶ ${w.activeTool}(${w.activeToolArgs ?? ""})`)
       : lastTool
-        ? `${toolStatusIcon(lastTool.status)} ${lastTool.toolName}(${lastTool.argsSummary})`
-        : w.status;
+        ? colorize(
+            lastTool.status === "error" ? "error" : "tool",
+            `${toolStatusIcon(lastTool.status)} ${lastTool.toolName}(${lastTool.argsSummary})`,
+          )
+        : colorize("muted", w.status);
     lines.push(
-      truncate(
-        `  ${statusIcon(w.status)} ${w.taskId}  ${formatTokensCompact(w.usage.totalTokens)} tok · ${w.toolCalls.length}⚙ · ${formatDuration(w, now)}  ${toolLabel}`,
+      truncateAnsi(
+        `  ${coloredStatusIcon(w.status)} ${boldText(w.taskId)}  ${colorize("accent", `${formatTokensCompact(w.usage.totalTokens)} tok`)} · ${colorize("tool", `${w.toolCalls.length}⚙`)} · ${colorize("muted", formatDuration(w, now))}  ${toolLabel}`,
         maxWidth,
       ),
     );
   }
 
   lines.push(
-    truncate(
-      `  Tip: /review-watch to switch between workers & inspect tool calls  |  /review-cancel to stop`,
-      maxWidth,
+    colorize(
+      "muted",
+      truncatePlain(
+        "  Tip: /review-watch to switch between workers & inspect tool calls  |  /review-cancel to stop",
+        maxWidth,
+      ),
     ),
   );
 
   return lines;
+}
+
+/**
+ * Formats a concise human-readable plan preview shown to the user before spinning up agents.
+ */
+export function formatPlanPreviewSummary(params: {
+  targetLabel: string;
+  modelLabel: string;
+  concurrency: number;
+  coverage: CoverageReport;
+  plan: ReviewPlan;
+  localEditsExcluded?: boolean;
+}): string {
+  const { targetLabel, modelLabel, concurrency, coverage, plan } = params;
+  const lines: string[] = [
+    `Review Plan (${targetLabel})`,
+    `Model: ${modelLabel} | Max parallel workers: ${concurrency}`,
+    `Files: ${coverage.counts.eligible} eligible, ${coverage.counts.excluded} excluded, ${coverage.counts.unsupported} unsupported`,
+  ];
+  if (params.localEditsExcluded) {
+    lines.push("Note: uncommitted local edits are excluded in --base mode.");
+  }
+  lines.push(`\nPlanned investigators (${plan.tasks.length}):`);
+  for (let i = 0; i < plan.tasks.length; i += 1) {
+    const t = plan.tasks[i]!;
+    const scopesPreview =
+      t.scopes.length <= 3
+        ? t.scopes.join(", ")
+        : `${t.scopes.slice(0, 3).join(", ")} (+${t.scopes.length - 3} more)`;
+    lines.push(`  ${i + 1}. ${t.taskId} [${t.lens}] -> ${modelLabel} (${scopesPreview})`);
+  }
+  if (plan.overflow.droppedTasks.length > 0) {
+    lines.push(
+      `Overflow: ${plan.overflow.droppedTasks.length} task(s) beyond pilot limit (${plan.overflow.uncoveredEligibleFiles.length} uncovered file(s)).`,
+    );
+  }
+  lines.push(
+    `Validation: 2 isolated validators per unique finding (+1 tie-breaker if they disagree), using ${modelLabel}.`,
+  );
+  return lines.join("\n");
 }
 
 /**
@@ -529,14 +772,19 @@ export function renderWatchTextSummary(
 
   const totalUsage = store.getTotalUsage();
   const totalTools = store.getTotalToolCalls();
+  const runModel = formatModelLabel(store.defaultProvider, store.defaultModel);
   const sections: string[] = [
     `=== pi-review watch [${store.runId}] (${workers.length} worker(s)) ===`,
-    `Run totals: ${formatTokenBreakdown(totalUsage)} | ${totalTools} tool call(s)`,
+    `Model: ${runModel} | Run totals: ${formatTokenBreakdown(totalUsage)} | ${totalTools} tool call(s)`,
   ];
 
   for (const w of workers) {
+    const workerModel = formatModelLabel(
+      w.provider ?? store.defaultProvider,
+      w.model ?? store.defaultModel,
+    );
     sections.push(
-      `\n${statusIcon(w.status)} ${w.taskId} [${w.role}] status=${w.status} · ${formatTokenBreakdown(w.usage)} · ${w.toolCalls.length} tool call(s) · time=${formatDuration(w)}`,
+      `\n${statusIcon(w.status)} ${w.taskId} [${w.role}] model=${workerModel} status=${w.status} · ${formatTokenBreakdown(w.usage)} · ${w.toolCalls.length} tool call(s) · time=${formatDuration(w)}`,
     );
     if (w.submissionSummary) {
       sections.push(`  result: ${w.submissionSummary}`);
@@ -544,7 +792,7 @@ export function renderWatchTextSummary(
     if (w.toolCalls.length > 0) {
       sections.push(`  tool calls:`);
       for (let i = 0; i < w.toolCalls.length; i += 1) {
-        sections.push(`  ${formatToolRow(w.toolCalls[i]!, i)}`);
+        sections.push(`  ${formatToolRowPlain(w.toolCalls[i]!, i)}`);
       }
     }
     const recent = w.logs.slice(-tailLines);
