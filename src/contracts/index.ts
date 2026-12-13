@@ -133,6 +133,50 @@ export const CandidateSchema = z.object({
 });
 export type Candidate = z.infer<typeof CandidateSchema>;
 
+export const NormalizedVerdictSchema = z.object({
+  taskId: z.string().min(1),
+  candidateId: z.string().min(1),
+  role: z.enum(["evidence_validator", "adversarial_validator", "tie_breaker"]),
+  originalStatus: ValidatorVerdictStatusSchema,
+  effectiveStatus: ValidatorVerdictStatusSchema,
+  downgraded: z.boolean(),
+  downgradeReason: z.string().min(1).optional(),
+  introducedByChange: z.boolean(),
+  evidenceCount: z.number().int().nonnegative(),
+  counterevidenceCount: z.number().int().nonnegative(),
+  rationale: z.string().min(1),
+});
+export type NormalizedVerdict = z.infer<typeof NormalizedVerdictSchema>;
+
+export const ValidatorFailureRecordSchema = z.object({
+  candidateId: z.string().min(1),
+  role: z.enum(["evidence_validator", "adversarial_validator", "tie_breaker"]),
+  taskId: z.string().min(1),
+  attempts: z.number().int().nonnegative(),
+  status: z.enum([
+    "failed",
+    "aborted",
+    "invalid_submission",
+    "missing",
+    "budget_exhausted",
+  ]),
+  error: z.string().min(1),
+  exitCode: z.number().int().nullable().optional(),
+  signal: z.string().nullable().optional(),
+});
+export type ValidatorFailureRecord = z.infer<typeof ValidatorFailureRecordSchema>;
+
+export const TieBreakerCompetingClaimSchema = z.object({
+  claimId: z.string().min(1),
+  rationale: z.string().min(1),
+  evidence: z.array(EvidenceRefSchema),
+  counterevidence: z.array(EvidenceRefSchema),
+});
+export type TieBreakerCompetingClaim = z.infer<typeof TieBreakerCompetingClaimSchema>;
+
+export const DecisionCompletenessSchema = z.enum(["complete", "incomplete"]);
+export type DecisionCompleteness = z.infer<typeof DecisionCompletenessSchema>;
+
 export const CandidateDecisionSchema = z.object({
   candidateId: z.string().min(1),
   decision: z.enum([
@@ -142,10 +186,31 @@ export const CandidateDecisionSchema = z.object({
     "incomplete",
     "needs_tie_breaker",
   ]),
+  completeness: DecisionCompletenessSchema.optional(),
+  preExisting: z.boolean().optional(),
+  tieBreakerInvoked: z.boolean().optional(),
+  budgetExhausted: z.boolean().optional(),
   reasons: z.array(z.string().min(1)).min(1),
+  record: z.string().min(1).optional(),
   verdicts: z.array(ValidatorSubmissionSchema),
+  normalizedVerdicts: z.array(NormalizedVerdictSchema).optional(),
+  failures: z.array(ValidatorFailureRecordSchema).optional(),
 });
 export type CandidateDecision = z.infer<typeof CandidateDecisionSchema>;
+
+export const CandidateVerdictsRecordSchema = z.object({
+  candidateId: z.string().min(1),
+  verdicts: z.array(ValidatorSubmissionSchema),
+  failures: z.array(ValidatorFailureRecordSchema),
+});
+export type CandidateVerdictsRecord = z.infer<typeof CandidateVerdictsRecordSchema>;
+
+export const VerdictsArtifactSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  runId: z.string().min(1),
+  byCandidate: z.record(z.string(), CandidateVerdictsRecordSchema),
+});
+export type VerdictsArtifact = z.infer<typeof VerdictsArtifactSchema>;
 
 export const WorkerTaskInputSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
@@ -447,12 +512,28 @@ export const SnapshotInfoSchema = z.object({
 });
 export type SnapshotInfo = z.infer<typeof SnapshotInfoSchema>;
 
+export const PreExistingIssueSchema = z.object({
+  id: z.string().min(1),
+  candidateId: z.string().min(1),
+  fingerprint: z.string().min(1),
+  title: z.string().min(1),
+  severity: SeveritySchema,
+  anchorId: z.string().min(1).nullable(),
+  location: LocationSchema.nullable(),
+  body: z.string().min(1),
+  evidence: z.array(EvidenceRefSchema),
+  reasons: z.array(z.string().min(1)).min(1),
+  suggestion: z.string().optional(),
+});
+export type PreExistingIssue = z.infer<typeof PreExistingIssueSchema>;
+
 export const ReviewReportSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
   runId: z.string().min(1),
   snapshot: SnapshotInfoSchema,
   status: z.enum(["complete", "incomplete", "canceled", "failed"]),
   comments: z.array(ReviewCommentSchema),
+  preExisting: z.array(PreExistingIssueSchema).default([]),
   candidates: z.array(CandidateSchema),
   decisions: z.array(CandidateDecisionSchema),
   usage: TokenUsageSchema,

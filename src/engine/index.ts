@@ -4,11 +4,11 @@ import {
   type CandidateDecision,
   type DiffAnchor,
   type Location,
+  type PreExistingIssue,
   type ReviewComment,
   type ReviewReport,
   type SnapshotInfo,
   type TokenUsage,
-  type ValidatorSubmission,
 } from "../contracts/index.js";
 
 export function emptyTokenUsage(): TokenUsage {
@@ -79,113 +79,13 @@ export {
   detectEffectClass,
 } from "./dedupe.js";
 
-export function decideCandidate(
-  candidateId: string,
-  verdicts: readonly ValidatorSubmission[],
-  options?: { expectedValidators?: number },
-): CandidateDecision {
-  const expected = options?.expectedValidators ?? 2;
-  const primaryVerdicts = verdicts.filter(
-    (v) => v.role === "evidence_validator" || v.role === "adversarial_validator",
-  );
-  const tieBreaker = verdicts.find((v) => v.role === "tie_breaker");
-
-  if (primaryVerdicts.length < expected) {
-    return {
-      candidateId,
-      decision: "incomplete",
-      reasons: [
-        `Expected ${expected} independent validator verdicts, received ${primaryVerdicts.length}.`,
-      ],
-      verdicts: [...verdicts],
-    };
-  }
-
-  const statuses = primaryVerdicts.map((v) => v.status);
-  const confirmedCount = statuses.filter((s) => s === "confirmed").length;
-  const rejectedCount = statuses.filter((s) => s === "rejected").length;
-  const uncertainCount = statuses.filter((s) => s === "uncertain").length;
-
-  if (confirmedCount === 2) {
-    const allIntroduced = primaryVerdicts.every((v) => v.introducedByChange);
-    const allHaveEvidence = primaryVerdicts.every((v) => v.evidence.length > 0);
-    if (!allIntroduced) {
-      return {
-        candidateId,
-        decision: "suppressed",
-        reasons: ["Both validators confirmed behavior, but not as introduced by this change."],
-        verdicts: [...verdicts],
-      };
-    }
-    if (!allHaveEvidence) {
-      return {
-        candidateId,
-        decision: "unresolved",
-        reasons: ["Confirmation downgraded to unresolved due to missing cited evidence."],
-        verdicts: [...verdicts],
-      };
-    }
-    return {
-      candidateId,
-      decision: "accepted",
-      reasons: ["Both independent validators confirmed the regression with cited evidence."],
-      verdicts: [...verdicts],
-    };
-  }
-
-  if (confirmedCount === 1 && (rejectedCount === 1 || uncertainCount === 1)) {
-    if (tieBreaker) {
-      if (
-        tieBreaker.status === "confirmed" &&
-        tieBreaker.introducedByChange &&
-        tieBreaker.evidence.length > 0
-      ) {
-        return {
-          candidateId,
-          decision: "accepted",
-          reasons: ["Tie-breaker resolved disagreement with verifiable evidence."],
-          verdicts: [...verdicts],
-        };
-      }
-      if (tieBreaker.status === "rejected") {
-        return {
-          candidateId,
-          decision: "suppressed",
-          reasons: ["Tie-breaker rejected the disputed claim."],
-          verdicts: [...verdicts],
-        };
-      }
-      return {
-        candidateId,
-        decision: "unresolved",
-        reasons: ["Tie-breaker could not resolve disagreement with verifiable evidence."],
-        verdicts: [...verdicts],
-      };
-    }
-    return {
-      candidateId,
-      decision: "needs_tie_breaker",
-      reasons: ["Validators disagreed (confirmed vs rejected/uncertain); tie-breaker required."],
-      verdicts: [...verdicts],
-    };
-  }
-
-  if (rejectedCount >= 1 && confirmedCount === 0) {
-    return {
-      candidateId,
-      decision: "suppressed",
-      reasons: ["Validators rejected the candidate claim."],
-      verdicts: [...verdicts],
-    };
-  }
-
-  return {
-    candidateId,
-    decision: "unresolved",
-    reasons: ["Both validators returned uncertain; retained for manual inspection."],
-    verdicts: [...verdicts],
-  };
-}
+export {
+  buildTieBreakerClaims,
+  decideCandidate,
+  formatDecisionRecord,
+  normalizeValidatorVerdict,
+  type DecideCandidateOptions,
+} from "./decision.js";
 
 export function resolveAnchorLocation(anchor: DiffAnchor): Location {
   const line = anchor.side === "LEFT" ? anchor.oldLine : anchor.newLine;
@@ -217,38 +117,67 @@ export function buildReviewReport(params: {
   );
 
   const comments: ReviewComment[] = [];
+  const preExisting: PreExistingIssue[] = [];
   let commentIndex = 1;
+  let preExistingIndex = 1;
   for (const candidate of params.candidates) {
     const decision = decisionById.get(candidate.id);
-    if (decision?.decision === "accepted") {
-      let kind: ReviewComment["kind"] = "inline";
-      let anchorId: string | null = candidate.anchorId;
-      let location: Location | null = candidate.location;
+    if (!decision) continue;
 
-      if (params.anchorById) {
-        const matched = params.anchorById.get(candidate.anchorId);
-        if (matched) {
-          kind = "inline";
-          anchorId = matched.id;
-          location = resolveAnchorLocation(matched);
-        } else {
-          // Inline position unavailable in snapshot anchor map -> fall back to summary comment
-          kind = "summary";
-          anchorId = null;
-          location = null;
-        }
+    const resolvePosition = (): {
+      kind: ReviewComment["kind"];
+      anchorId: string | null;
+      location: Location | null;
+    } => {
+      if (!params.anchorById) {
+        return {
+          kind: "inline",
+          anchorId: candidate.anchorId,
+          location: candidate.location,
+        };
       }
+      const matched = params.anchorById.get(candidate.anchorId);
+      if (matched) {
+        return {
+          kind: "inline",
+          anchorId: matched.id,
+          location: resolveAnchorLocation(matched),
+        };
+      }
+      return {
+        kind: "summary",
+        anchorId: null,
+        location: null,
+      };
+    };
 
+    if (decision.decision === "accepted") {
+      const pos = resolvePosition();
       comments.push({
         id: `F${String(commentIndex++).padStart(3, "0")}`,
         fingerprint: candidate.fingerprint,
-        kind,
-        anchorId,
-        location,
+        kind: pos.kind,
+        anchorId: pos.anchorId,
+        location: pos.location,
         severity: candidate.severity,
         body: candidate.body,
         evidence: candidate.evidence,
         decision: "accepted",
+        suggestion: candidate.suggestion,
+      });
+    } else if (decision.preExisting) {
+      const pos = resolvePosition();
+      preExisting.push({
+        id: `P${String(preExistingIndex++).padStart(3, "0")}`,
+        candidateId: candidate.id,
+        fingerprint: candidate.fingerprint,
+        title: candidate.title,
+        severity: candidate.severity,
+        anchorId: pos.anchorId,
+        location: pos.location,
+        body: candidate.body,
+        evidence: candidate.evidence,
+        reasons: [...decision.reasons],
         suggestion: candidate.suggestion,
       });
     }
@@ -260,6 +189,7 @@ export function buildReviewReport(params: {
     snapshot: params.snapshot,
     status: params.status,
     comments,
+    preExisting,
     candidates: [...params.candidates],
     decisions: [...params.decisions],
     usage: params.usage,

@@ -7,6 +7,7 @@ import {
   SCHEMA_VERSION,
   type Candidate,
   type CandidateDecision,
+  type CandidateVerdictsRecord,
   type ContextPacket,
   type CoverageReport,
   type InvestigatorSubmission,
@@ -16,8 +17,11 @@ import {
   type ReviewReport,
   type ReviewTarget,
   type RunManifest,
+  type TieBreakerCompetingClaim,
   type TokenUsage,
+  type ValidatorFailureRecord,
   type ValidatorSubmission,
+  type VerdictsArtifact,
   type WorkerProcessResult,
   type WorkerRole,
   type WorkerTaskInput,
@@ -38,6 +42,7 @@ import {
 import {
   addTokenUsage,
   buildReviewReport,
+  buildTieBreakerClaims,
   classifyChangedFiles,
   decideCandidate,
   deduplicateFindings,
@@ -76,6 +81,8 @@ export interface LocalReviewRunOutcome {
   manifestPath: string;
   coveragePath: string;
   planPath: string;
+  verdictsPath: string;
+  decisionsPath: string;
   report: ReviewReport;
   manifest: RunManifest;
   coverage: CoverageReport;
@@ -141,6 +148,8 @@ export async function runLocalReview(
   const reportPath = path.join(runDir, "review.json");
   const coveragePath = path.join(runDir, "coverage.json");
   const planPath = path.join(runDir, "plan.json");
+  const verdictsPath = path.join(runDir, "verdicts.json");
+  const decisionsPath = path.join(runDir, "decisions.json");
 
   await mkdir(runDir, { recursive: true });
 
@@ -480,6 +489,7 @@ export async function runLocalReview(
       candidate: Candidate,
       role: "evidence_validator" | "adversarial_validator" | "tie_breaker",
       attempt: number,
+      competingClaims?: readonly TieBreakerCompetingClaim[],
     ): WorkerTaskInput => {
       const suffix =
         role === "evidence_validator"
@@ -489,6 +499,16 @@ export async function runLocalReview(
             : "tie-breaker";
       const taskId = `val-${candidate.id}-${suffix}`;
       const attemptDir = path.join(runDir, "tasks", taskId, `attempt-${attempt}`);
+      const contextPacket: Record<string, unknown> = {
+        snapshot: snapshot.info,
+        diff: snapshot.diffText,
+        anchoredDiff: snapshot.parsedDiff.anchoredDiff,
+        anchors: snapshot.parsedDiff.anchors,
+        candidate,
+      };
+      if (role === "tie_breaker" && competingClaims) {
+        contextPacket.competingClaims = competingClaims;
+      }
       return {
         schemaVersion: SCHEMA_VERSION,
         runId,
@@ -502,13 +522,7 @@ export async function runLocalReview(
         allowedFiles: snapshot.allTargetFiles,
         expectedTools: [...EXPECTED_WORKER_TOOLS],
         instructions: buildRoleInstructions(role),
-        contextPacket: {
-          snapshot: snapshot.info,
-          diff: snapshot.diffText,
-          anchoredDiff: snapshot.parsedDiff.anchoredDiff,
-          anchors: snapshot.parsedDiff.anchors,
-          candidate,
-        },
+        contextPacket,
         candidate,
       };
     };
@@ -552,6 +566,62 @@ export async function runLocalReview(
     await writeJsonAtomic(path.join(runDir, "candidates.json"), candidates);
 
     const verdictsByCandidate = new Map<string, ValidatorSubmission[]>();
+    const failuresByCandidate = new Map<string, ValidatorFailureRecord[]>();
+    const tieBreakerBudgetExhaustedByCandidate = new Set<string>();
+
+    const recordFailure = (
+      candidateId: string,
+      failure: ValidatorFailureRecord,
+    ): void => {
+      const list = failuresByCandidate.get(candidateId) ?? [];
+      list.push(failure);
+      failuresByCandidate.set(candidateId, list);
+    };
+
+    const isBudgetCeilingError = (err: unknown): err is PoolCeilingError =>
+      err instanceof PoolCeilingError &&
+      (err.code === "VALIDATION_CEILING_EXCEEDED" ||
+        err.code === "TOKEN_BUDGET_EXCEEDED" ||
+        err.code === "COST_BUDGET_EXCEEDED");
+
+    const buildFailureFromResult = (
+      candidateId: string,
+      role: "evidence_validator" | "adversarial_validator" | "tie_breaker",
+      taskId: string,
+      attempts: number,
+      res: WorkerProcessResult | null,
+      fallbackError?: string,
+    ): ValidatorFailureRecord => {
+      if (!res) {
+        return {
+          candidateId,
+          role,
+          taskId,
+          attempts,
+          status: "missing",
+          error: fallbackError ?? "Validator produced no result.",
+        };
+      }
+      const status: ValidatorFailureRecord["status"] =
+        res.status === "aborted"
+          ? "aborted"
+          : res.status === "invalid_submission"
+            ? "invalid_submission"
+            : "failed";
+      return {
+        candidateId,
+        role,
+        taskId,
+        attempts,
+        status,
+        error:
+          res.error ??
+          fallbackError ??
+          `Validator exited with status ${res.status} (code=${res.exitCode}).`,
+        exitCode: res.exitCode,
+        signal: res.signal,
+      };
+    };
 
     if (candidates.length > 0 && !runController.signal.aborted) {
       phase = "validating";
@@ -562,9 +632,16 @@ export async function runLocalReview(
         candidate: Candidate,
         role: "evidence_validator" | "adversarial_validator",
         initialResult: WorkerProcessResult | null,
-      ): Promise<WorkerProcessResult | null> => {
+        initialError?: string,
+      ): Promise<{
+        result: WorkerProcessResult | null;
+        attempts: number;
+        error?: string;
+      }> => {
         const taskId = makeValidationTask(candidate, role, 1).taskId;
         let current = initialResult;
+        let attempts = initialResult ? 1 : 0;
+        let lastError = initialError;
         try {
           for (
             let attempt = 2;
@@ -585,14 +662,15 @@ export async function runLocalReview(
                 () => executeSingleAttempt(retryTask),
                 runController.signal,
               );
+              attempts = attempt;
             } catch (err) {
-              errors.push(
-                `${retryTask.taskId} (attempt ${attempt}): ${err instanceof Error ? err.message : String(err)}`,
-              );
+              const msg = err instanceof Error ? err.message : String(err);
+              lastError = msg;
+              errors.push(`${retryTask.taskId} (attempt ${attempt}): ${msg}`);
               break;
             }
           }
-          return current;
+          return { result: current, attempts, error: lastError };
         } finally {
           acceptor.closeTask(taskId);
           completedTasks += 1;
@@ -604,6 +682,7 @@ export async function runLocalReview(
         candidate: Candidate,
       ): Promise<void> => {
         verdictsByCandidate.set(candidate.id, []);
+        failuresByCandidate.set(candidate.id, []);
         const evidenceTask = makeValidationTask(candidate, "evidence_validator", 1);
         const adversarialTask = makeValidationTask(
           candidate,
@@ -622,9 +701,30 @@ export async function runLocalReview(
             { signal: runController.signal },
           );
         } catch (err) {
-          errors.push(
-            `val-${candidate.id}: ${err instanceof Error ? err.message : String(err)}`,
-          );
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`val-${candidate.id}: ${msg}`);
+          const failureStatus: ValidatorFailureRecord["status"] =
+            isBudgetCeilingError(err)
+              ? "budget_exhausted"
+              : err instanceof PoolCeilingError && err.code === "ABORTED"
+                ? "aborted"
+                : "failed";
+          recordFailure(candidate.id, {
+            candidateId: candidate.id,
+            role: "evidence_validator",
+            taskId: evidenceTask.taskId,
+            attempts: 0,
+            status: failureStatus,
+            error: msg,
+          });
+          recordFailure(candidate.id, {
+            candidateId: candidate.id,
+            role: "adversarial_validator",
+            taskId: adversarialTask.taskId,
+            attempts: 0,
+            status: failureStatus,
+            error: msg,
+          });
           acceptor.closeTask(evidenceTask.taskId);
           acceptor.closeTask(adversarialTask.taskId);
           completedTasks += 2;
@@ -634,29 +734,79 @@ export async function runLocalReview(
 
         const [evSettled, advSettled] = pairResults;
         const evInitial = evSettled.status === "fulfilled" ? evSettled.value : null;
+        let evInitialError: string | undefined;
         if (evSettled.status === "rejected") {
-          errors.push(
-            `${evidenceTask.taskId}: ${evSettled.reason instanceof Error ? evSettled.reason.message : String(evSettled.reason)}`,
-          );
+          evInitialError =
+            evSettled.reason instanceof Error
+              ? evSettled.reason.message
+              : String(evSettled.reason);
+          errors.push(`${evidenceTask.taskId}: ${evInitialError}`);
         }
 
         const advInitial =
           advSettled.status === "fulfilled" ? advSettled.value : null;
+        let advInitialError: string | undefined;
         if (advSettled.status === "rejected") {
-          errors.push(
-            `${adversarialTask.taskId}: ${advSettled.reason instanceof Error ? advSettled.reason.message : String(advSettled.reason)}`,
-          );
+          advInitialError =
+            advSettled.reason instanceof Error
+              ? advSettled.reason.message
+              : String(advSettled.reason);
+          errors.push(`${adversarialTask.taskId}: ${advInitialError}`);
         }
 
-        const [evFinal, advFinal] = await Promise.all([
-          retryValidatorIfNeeded(candidate, "evidence_validator", evInitial),
-          retryValidatorIfNeeded(candidate, "adversarial_validator", advInitial),
+        const [evOutcome, advOutcome] = await Promise.all([
+          retryValidatorIfNeeded(
+            candidate,
+            "evidence_validator",
+            evInitial,
+            evInitialError,
+          ),
+          retryValidatorIfNeeded(
+            candidate,
+            "adversarial_validator",
+            advInitial,
+            advInitialError,
+          ),
         ]);
 
         const list = verdictsByCandidate.get(candidate.id) ?? [];
-        for (const res of [evFinal, advFinal]) {
+        const outcomes: Array<{
+          role: "evidence_validator" | "adversarial_validator";
+          taskId: string;
+          outcome: {
+            result: WorkerProcessResult | null;
+            attempts: number;
+            error?: string;
+          };
+        }> = [
+          {
+            role: "evidence_validator",
+            taskId: evidenceTask.taskId,
+            outcome: evOutcome,
+          },
+          {
+            role: "adversarial_validator",
+            taskId: adversarialTask.taskId,
+            outcome: advOutcome,
+          },
+        ];
+
+        for (const item of outcomes) {
+          const res = item.outcome.result;
           if (res && res.status === "succeeded" && res.submission?.kind === "validation") {
             list.push(res.submission);
+          } else {
+            recordFailure(
+              candidate.id,
+              buildFailureFromResult(
+                candidate.id,
+                item.role,
+                item.taskId,
+                item.outcome.attempts,
+                res,
+                item.outcome.error,
+              ),
+            );
           }
         }
         verdictsByCandidate.set(candidate.id, list);
@@ -665,15 +815,155 @@ export async function runLocalReview(
       await Promise.allSettled(
         candidates.map((candidate) => runCandidateValidationPair(candidate)),
       );
+
+      // Conditional tie-breaker phase: schedule one fresh tie-breaker for each
+      // candidate whose primary pair disagreed (needs_tie_breaker).
+      const tieBreakerCandidates = candidates.filter((candidate) => {
+        const prelim = decideCandidate(
+          candidate.id,
+          verdictsByCandidate.get(candidate.id) ?? [],
+          { failures: failuresByCandidate.get(candidate.id) ?? [] },
+        );
+        return prelim.decision === "needs_tie_breaker";
+      });
+
+      if (tieBreakerCandidates.length > 0 && !runController.signal.aborted) {
+        totalTasks += tieBreakerCandidates.length;
+        emitProgress();
+
+        const runTieBreaker = async (candidate: Candidate): Promise<void> => {
+          const primaryVerdicts = verdictsByCandidate.get(candidate.id) ?? [];
+          const competingClaims = buildTieBreakerClaims(primaryVerdicts);
+          const baseTask = makeValidationTask(
+            candidate,
+            "tie_breaker",
+            1,
+            competingClaims,
+          );
+          const maxAttempts = 1 + ceilings.maxTaskRetries;
+          let lastResult: WorkerProcessResult | null = null;
+          let attemptsMade = 0;
+          let lastError: string | undefined;
+          let budgetExhaustedBeforeRun = false;
+
+          try {
+            for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+              if (runController.signal.aborted) {
+                break;
+              }
+              const task =
+                attempt === 1
+                  ? baseTask
+                  : makeValidationTask(candidate, "tie_breaker", attempt, competingClaims);
+              try {
+                lastResult = await pool.runForRole(
+                  "tie_breaker",
+                  () => executeSingleAttempt(task),
+                  runController.signal,
+                );
+                attemptsMade = attempt;
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                lastError = msg;
+                errors.push(`${task.taskId} (attempt ${attempt}): ${msg}`);
+                if (isBudgetCeilingError(err) && attemptsMade === 0) {
+                  budgetExhaustedBeforeRun = true;
+                  tieBreakerBudgetExhaustedByCandidate.add(candidate.id);
+                  recordFailure(candidate.id, {
+                    candidateId: candidate.id,
+                    role: "tie_breaker",
+                    taskId: task.taskId,
+                    attempts: 0,
+                    status: "budget_exhausted",
+                    error: msg,
+                  });
+                } else if (err instanceof PoolCeilingError && err.code === "ABORTED") {
+                  recordFailure(candidate.id, {
+                    candidateId: candidate.id,
+                    role: "tie_breaker",
+                    taskId: task.taskId,
+                    attempts: attemptsMade,
+                    status: "aborted",
+                    error: msg,
+                  });
+                }
+                break;
+              }
+
+              if (
+                lastResult.status === "succeeded" ||
+                lastResult.status === "aborted"
+              ) {
+                break;
+              }
+            }
+
+            if (
+              lastResult &&
+              lastResult.status === "succeeded" &&
+              lastResult.submission?.kind === "validation"
+            ) {
+              const list = verdictsByCandidate.get(candidate.id) ?? [];
+              list.push(lastResult.submission);
+              verdictsByCandidate.set(candidate.id, list);
+            } else if (!budgetExhaustedBeforeRun) {
+              const existingTbFailures = (
+                failuresByCandidate.get(candidate.id) ?? []
+              ).filter((f) => f.role === "tie_breaker");
+              if (existingTbFailures.length === 0) {
+                recordFailure(
+                  candidate.id,
+                  buildFailureFromResult(
+                    candidate.id,
+                    "tie_breaker",
+                    baseTask.taskId,
+                    attemptsMade,
+                    lastResult,
+                    lastError,
+                  ),
+                );
+              }
+            }
+          } finally {
+            acceptor.closeTask(baseTask.taskId);
+            completedTasks += 1;
+            emitProgress();
+          }
+        };
+
+        await Promise.allSettled(
+          tieBreakerCandidates.map((candidate) => runTieBreaker(candidate)),
+        );
+      }
     }
 
     phase = "deciding";
     emitProgress();
 
+    const verdictsByCandidateRecord: Record<string, CandidateVerdictsRecord> = {};
+    for (const candidate of candidates) {
+      verdictsByCandidateRecord[candidate.id] = {
+        candidateId: candidate.id,
+        verdicts: [...(verdictsByCandidate.get(candidate.id) ?? [])],
+        failures: [...(failuresByCandidate.get(candidate.id) ?? [])],
+      };
+    }
+    const verdictsArtifact: VerdictsArtifact = {
+      schemaVersion: SCHEMA_VERSION,
+      runId,
+      byCandidate: verdictsByCandidateRecord,
+    };
+    await writeJsonAtomic(verdictsPath, verdictsArtifact);
+
     const decisions: CandidateDecision[] = candidates.map((candidate) =>
-      decideCandidate(candidate.id, verdictsByCandidate.get(candidate.id) ?? []),
+      decideCandidate(candidate.id, verdictsByCandidate.get(candidate.id) ?? [], {
+        failures: failuresByCandidate.get(candidate.id) ?? [],
+        tieBreakerBudgetExhausted: tieBreakerBudgetExhaustedByCandidate.has(
+          candidate.id,
+        ),
+      }),
     );
-    await writeJsonAtomic(path.join(runDir, "decisions.json"), decisions);
+    await writeJsonAtomic(decisionsPath, decisions);
 
     const finishedMs = Date.now();
     const finishedAt = new Date(finishedMs).toISOString();
@@ -683,7 +973,11 @@ export async function runLocalReview(
     if (options.signal?.aborted) {
       finalStatus = "canceled";
       phase = "canceled";
-    } else if (runTimedOut || errors.length > 0) {
+    } else if (
+      runTimedOut ||
+      errors.length > 0 ||
+      decisions.some((d) => d.decision === "incomplete")
+    ) {
       finalStatus = "incomplete";
       phase = "complete";
     } else {
@@ -729,6 +1023,8 @@ export async function runLocalReview(
       manifestPath,
       coveragePath,
       planPath,
+      verdictsPath,
+      decisionsPath,
       report,
       manifest: finalManifest,
       coverage,
