@@ -1,11 +1,14 @@
 import { randomBytes } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import {
   EXPECTED_WORKER_TOOLS,
   SCHEMA_VERSION,
   type CandidateDecision,
+  type ContextPacket,
+  type CoverageReport,
   type InvestigatorSubmission,
+  type ReviewPlan,
   type ReviewProgressSnapshot,
   type ReviewReport,
   type ReviewTarget,
@@ -16,14 +19,29 @@ import {
   type WorkerRole,
   type WorkerTaskInput,
 } from "../../contracts/index.js";
+import {
+  buildContextPacket,
+  type ContextBudget,
+  type TrustedRule,
+} from "../../context/context-builder.js";
 import { freezeGitSnapshot } from "../../context/git-snapshot.js";
+import {
+  extractImportSpecifiers,
+  extractSymbolsFromSource,
+  hunksToTargetRanges,
+  resolveRelativeImport,
+  type SemanticReferenceProvider,
+} from "../../context/symbol-analysis.js";
 import {
   addTokenUsage,
   buildReviewReport,
+  classifyChangedFiles,
   decideCandidate,
   deduplicateFindings,
   emptyTokenUsage,
-  planInvestigationTasks,
+  planReview,
+  type FilePlanningEvidence,
+  type PlanningLimits,
 } from "../../engine/index.js";
 import { writeJsonAtomic } from "../../reporters/json-reporter.js";
 import { LocalConcurrencyPool } from "./pool.js";
@@ -37,6 +55,10 @@ export interface LocalReviewRunOptions {
   baseRef?: string;
   maxConcurrency?: number;
   workerTimeoutMs?: number;
+  planningLimits?: Partial<PlanningLimits>;
+  contextBudget?: Partial<ContextBudget>;
+  referenceProvider?: SemanticReferenceProvider;
+  trustedRules?: readonly TrustedRule[];
   adapter: WorkerProcessAdapter;
   signal?: AbortSignal;
   onProgress?: (progress: ReviewProgressSnapshot) => void;
@@ -47,8 +69,13 @@ export interface LocalReviewRunOutcome {
   runDir: string;
   reportPath: string;
   manifestPath: string;
+  coveragePath: string;
+  planPath: string;
   report: ReviewReport;
   manifest: RunManifest;
+  coverage: CoverageReport;
+  plan: ReviewPlan;
+  contextPackets: Record<string, ContextPacket>;
   workerResults: WorkerProcessResult[];
 }
 
@@ -85,6 +112,8 @@ export async function runLocalReview(
   const runDir = path.join(outputRoot, runId);
   const manifestPath = path.join(runDir, "manifest.json");
   const reportPath = path.join(runDir, "review.json");
+  const coveragePath = path.join(runDir, "coverage.json");
+  const planPath = path.join(runDir, "plan.json");
 
   await mkdir(runDir, { recursive: true });
 
@@ -138,6 +167,85 @@ export async function runLocalReview(
     anchors: snapshot.parsedDiff.anchors,
   });
 
+  // Read changed non-binary file contents once for coverage header checks & planning evidence
+  const changedFileContents = new Map<string, string>();
+  for (const entry of snapshot.parsedDiff.files) {
+    if (entry.isBinary || entry.isSubmodule) continue;
+    const canonicalPath = entry.newPath || entry.oldPath;
+    const primaryPath =
+      entry.status === "deleted"
+        ? path.join(snapshot.baseDir, entry.oldPath)
+        : path.join(snapshot.targetDir, canonicalPath);
+    try {
+      const text = await readFile(primaryPath, "utf8");
+      changedFileContents.set(canonicalPath, text);
+    } catch {
+      // Unreadable or missing in snapshot; skip content inspection
+    }
+  }
+
+  const coverage = classifyChangedFiles({
+    snapshotId: snapshot.info.id,
+    parsedDiff: snapshot.parsedDiff,
+    fileContents: changedFileContents,
+  });
+  await writeJsonAtomic(coveragePath, coverage);
+
+  const allFilesSet = new Set(snapshot.allTargetFiles);
+  const diffFileByPath = new Map(
+    snapshot.parsedDiff.files.map((f) => [f.newPath || f.oldPath, f]),
+  );
+  const evidenceByFile = new Map<string, FilePlanningEvidence>();
+
+  for (const disp of coverage.files) {
+    if (disp.disposition !== "eligible") continue;
+    const text = changedFileContents.get(disp.path);
+    const diffEntry = diffFileByPath.get(disp.path);
+    const symbols =
+      text && diffEntry
+        ? extractSymbolsFromSource(disp.path, text, hunksToTargetRanges(diffEntry.hunks))
+        : [];
+    const imports = text
+      ? extractImportSpecifiers(text)
+          .map((spec) => resolveRelativeImport(disp.path, spec, allFilesSet))
+          .filter((resolved): resolved is string => resolved !== null)
+      : [];
+
+    evidenceByFile.set(disp.path, {
+      path: disp.path,
+      changedLines: disp.addedLines + disp.deletedLines,
+      symbols,
+      contentSample: text ? text.slice(0, 16_000) : undefined,
+      imports,
+    });
+  }
+
+  const plan = planReview({
+    coverage,
+    evidenceByFile,
+    limits: options.planningLimits,
+  });
+  await writeJsonAtomic(planPath, plan);
+
+  const contextPackets: Record<string, ContextPacket> = {};
+  const scheduledBundleIds = new Set(plan.tasks.map((t) => t.bundleId));
+  for (const bundle of plan.bundles) {
+    if (!scheduledBundleIds.has(bundle.bundleId)) continue;
+    const packet = await buildContextPacket({
+      bundleId: bundle.bundleId,
+      snapshot,
+      scopes: bundle.scopes,
+      referenceProvider: options.referenceProvider,
+      trustedRules: options.trustedRules,
+      budget: options.contextBudget,
+    });
+    contextPackets[bundle.bundleId] = packet;
+    await writeJsonAtomic(
+      path.join(runDir, "context", `${bundle.bundleId}.json`),
+      packet,
+    );
+  }
+
   const manifest: RunManifest = {
     schemaVersion: SCHEMA_VERSION,
     runId,
@@ -181,7 +289,7 @@ export async function runLocalReview(
     }, options.signal);
   };
 
-  const plannedInvestigations = planInvestigationTasks(snapshot.info.changedFiles);
+  const plannedInvestigations = plan.tasks;
   totalTasks = plannedInvestigations.length;
 
   const investigatorSubmissions: InvestigatorSubmission[] = [];
@@ -190,12 +298,13 @@ export async function runLocalReview(
     phase = "investigating";
     emitProgress();
 
-    const invTasks: WorkerTaskInput[] = plannedInvestigations.map((plan) => {
-      const attemptDir = path.join(runDir, "tasks", plan.taskId, "attempt-1");
+    const invTasks: WorkerTaskInput[] = plannedInvestigations.map((plannedTask) => {
+      const attemptDir = path.join(runDir, "tasks", plannedTask.taskId, "attempt-1");
+      const packet = contextPackets[plannedTask.bundleId];
       return {
         schemaVersion: SCHEMA_VERSION,
         runId,
-        taskId: plan.taskId,
+        taskId: plannedTask.taskId,
         attempt: 1,
         role: "investigator",
         snapshotRoot: snapshot.snapshotRoot,
@@ -204,14 +313,17 @@ export async function runLocalReview(
         startupCheckPath: path.join(attemptDir, "startup-check.json"),
         allowedFiles: snapshot.allTargetFiles,
         expectedTools: [...EXPECTED_WORKER_TOOLS],
-        instructions: buildRoleInstructions("investigator", plan.lens),
+        instructions: buildRoleInstructions("investigator", plannedTask.lens),
         contextPacket: {
-          lens: plan.lens,
-          scopes: plan.scopes,
+          lens: plannedTask.lens,
+          bundleId: plannedTask.bundleId,
+          scopes: plannedTask.scopes,
+          routingReasons: plannedTask.routingReasons,
           snapshot: snapshot.info,
           diff: snapshot.diffText,
-          anchoredDiff: snapshot.parsedDiff.anchoredDiff,
-          anchors: snapshot.parsedDiff.anchors,
+          anchoredDiff: packet?.anchoredDiff ?? snapshot.parsedDiff.anchoredDiff,
+          anchors: packet?.anchors ?? snapshot.parsedDiff.anchors,
+          packet,
         },
       };
     });
@@ -357,8 +469,13 @@ export async function runLocalReview(
     runDir,
     reportPath,
     manifestPath,
+    coveragePath,
+    planPath,
     report,
     manifest: finalManifest,
+    coverage,
+    plan,
+    contextPackets,
     workerResults,
   };
 }

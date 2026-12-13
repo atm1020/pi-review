@@ -209,6 +209,199 @@ export const ParsedDiffSchema = z.object({
 });
 export type ParsedDiff = z.infer<typeof ParsedDiffSchema>;
 
+export const FileDispositionStatusSchema = z.enum([
+  "eligible",
+  "excluded",
+  "unsupported",
+]);
+export type FileDispositionStatus = z.infer<typeof FileDispositionStatusSchema>;
+
+export const ExclusionReasonSchema = z.enum([
+  "generated",
+  "lockfile",
+  "dependency",
+  "binary",
+  "submodule",
+]);
+export type ExclusionReason = z.infer<typeof ExclusionReasonSchema>;
+
+export const FileDispositionSchema = z.object({
+  path: z.string().min(1),
+  oldPath: z.string().min(1),
+  newPath: z.string().min(1),
+  changeStatus: DiffFileEntrySchema.shape.status,
+  disposition: FileDispositionStatusSchema,
+  exclusionReason: ExclusionReasonSchema.optional(),
+  reason: z.string().min(1).optional(),
+  language: z.string().min(1).optional(),
+  hunkCount: z.number().int().nonnegative(),
+  addedLines: z.number().int().nonnegative(),
+  deletedLines: z.number().int().nonnegative(),
+});
+export type FileDisposition = z.infer<typeof FileDispositionSchema>;
+
+export const CoverageReportSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  snapshotId: z.string().min(1),
+  totalChangedFiles: z.number().int().nonnegative(),
+  counts: z.object({
+    eligible: z.number().int().nonnegative(),
+    excluded: z.number().int().nonnegative(),
+    unsupported: z.number().int().nonnegative(),
+  }),
+  excludedByReason: z.object({
+    generated: z.number().int().nonnegative(),
+    lockfile: z.number().int().nonnegative(),
+    dependency: z.number().int().nonnegative(),
+    binary: z.number().int().nonnegative(),
+    submodule: z.number().int().nonnegative(),
+  }),
+  files: z.array(FileDispositionSchema),
+  eligibleFiles: z.array(z.string().min(1)),
+  excludedFiles: z.array(z.string().min(1)),
+  unsupportedFiles: z.array(z.string().min(1)),
+});
+export type CoverageReport = z.infer<typeof CoverageReportSchema>;
+
+export const ExtractedSymbolKindSchema = z.enum([
+  "function",
+  "method",
+  "class",
+  "interface",
+  "type",
+  "const",
+  "variable",
+  "sql_object",
+  "route",
+]);
+export type ExtractedSymbolKind = z.infer<typeof ExtractedSymbolKindSchema>;
+
+export const ExtractedSymbolSchema = z.object({
+  name: z.string().min(1),
+  kind: ExtractedSymbolKindSchema,
+  path: z.string().min(1),
+  startLine: z.number().int().positive(),
+  endLine: z.number().int().positive(),
+  exported: z.boolean(),
+  signature: z.string(),
+  changed: z.boolean(),
+});
+export type ExtractedSymbol = z.infer<typeof ExtractedSymbolSchema>;
+
+export const SymbolReferenceSchema = z.object({
+  symbol: z.string().min(1),
+  definedIn: z.string().min(1),
+  callerPath: z.string().min(1),
+  callerSymbol: z.string().min(1).optional(),
+  line: z.number().int().positive(),
+  endLine: z.number().int().positive(),
+  snippet: z.string(),
+  resolution: z.enum(["semantic", "heuristic"]),
+});
+export type SymbolReference = z.infer<typeof SymbolReferenceSchema>;
+
+export const ContextExcerptKindSchema = z.enum([
+  "base_behavior",
+  "target_behavior",
+  "caller",
+  "test",
+  "trusted_rule",
+  "repository_prose",
+]);
+export type ContextExcerptKind = z.infer<typeof ContextExcerptKindSchema>;
+
+export const ContextExcerptSchema = z.object({
+  sourceId: z.string().min(1),
+  kind: ContextExcerptKindSchema,
+  revision: z.enum(["base", "target", "policy"]),
+  path: z.string().min(1),
+  startLine: z.number().int().positive(),
+  endLine: z.number().int().positive(),
+  symbol: z.string().min(1).optional(),
+  relatedSymbol: z.string().min(1).optional(),
+  resolution: z.enum(["semantic", "heuristic"]).optional(),
+  content: z.string(),
+  truncated: z.boolean(),
+  treatAsData: z.boolean(),
+});
+export type ContextExcerpt = z.infer<typeof ContextExcerptSchema>;
+
+export const ContextPacketSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  bundleId: z.string().min(1),
+  snapshotId: z.string().min(1),
+  scopes: z.array(z.string().min(1)),
+  prosePolicy: z.literal("repository_content_is_untrusted_data"),
+  resolution: z.enum(["complete", "partial"]),
+  referenceProvider: z.string().min(1),
+  resolutionNotes: z.array(z.string()),
+  changedSymbols: z.array(ExtractedSymbolSchema),
+  anchoredDiff: z.string(),
+  anchoredDiffTruncated: z.boolean(),
+  anchors: z.array(DiffAnchorSchema),
+  excerpts: z.array(ContextExcerptSchema),
+  budget: z.object({
+    maxTotalChars: z.number().int().positive(),
+    usedChars: z.number().int().nonnegative(),
+    truncatedExcerpts: z.number().int().nonnegative(),
+    omittedExcerpts: z.number().int().nonnegative(),
+  }),
+});
+export type ContextPacket = z.infer<typeof ContextPacketSchema>;
+
+export const InvestigationLensSchema = z.enum([
+  "correctness",
+  "regression",
+  "data_integrity",
+  "api_compatibility",
+]);
+export type InvestigationLens = z.infer<typeof InvestigationLensSchema>;
+
+export const PlannedBundleSchema = z.object({
+  bundleId: z.string().min(1),
+  scopes: z.array(z.string().min(1)).min(1),
+  changedLines: z.number().int().nonnegative(),
+  lenses: z.array(InvestigationLensSchema).min(1),
+  routingReasons: z.array(z.string()),
+  splitFromGroup: z.string().min(1).optional(),
+});
+export type PlannedBundle = z.infer<typeof PlannedBundleSchema>;
+
+export const PlannedInvestigationTaskSchema = z.object({
+  taskId: z.string().min(1),
+  bundleId: z.string().min(1),
+  lens: InvestigationLensSchema,
+  scopes: z.array(z.string().min(1)).min(1),
+  routingReasons: z.array(z.string()),
+});
+export type PlannedInvestigationTask = z.infer<typeof PlannedInvestigationTaskSchema>;
+
+export const PlanOverflowSchema = z.object({
+  hasOverflow: z.boolean(),
+  droppedTaskCount: z.number().int().nonnegative(),
+  droppedTasks: z.array(PlannedInvestigationTaskSchema),
+  uncoveredEligibleFiles: z.array(z.string().min(1)),
+  partiallyCoveredEligibleFiles: z.array(z.string().min(1)),
+  reasons: z.array(z.string()),
+});
+export type PlanOverflow = z.infer<typeof PlanOverflowSchema>;
+
+export const ReviewPlanSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  snapshotId: z.string().min(1),
+  plannerVersion: z.literal("deterministic-v1"),
+  limits: z.object({
+    maxFilesPerBundle: z.number().int().positive(),
+    maxChangedLinesPerBundle: z.number().int().positive(),
+    maxDiscoveryTasks: z.number().int().positive(),
+  }),
+  bundles: z.array(PlannedBundleSchema),
+  tasks: z.array(PlannedInvestigationTaskSchema),
+  overflow: PlanOverflowSchema,
+  accountedEligibleFiles: z.array(z.string().min(1)),
+});
+export type ReviewPlan = z.infer<typeof ReviewPlanSchema>;
+
 export const ReviewCommentSchema = z.object({
   id: z.string().min(1),
   fingerprint: z.string().min(1),

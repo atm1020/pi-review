@@ -35,7 +35,20 @@ export function addTokenUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
   };
 }
 
-export interface PlannedInvestigationTask {
+export {
+  classifyChangedFiles,
+  detectLanguage,
+  type ClassifyChangedFilesOptions,
+} from "./coverage.js";
+export {
+  DEFAULT_PLANNING_LIMITS,
+  planReview,
+  type FilePlanningEvidence,
+  type PlanReviewOptions,
+  type PlanningLimits,
+} from "./planner.js";
+
+export interface LegacyPlannedInvestigationTask {
   taskId: string;
   lens: "correctness" | "regression";
   scopes: string[];
@@ -43,7 +56,7 @@ export interface PlannedInvestigationTask {
 
 export function planInvestigationTasks(
   changedFiles: readonly string[],
-): PlannedInvestigationTask[] {
+): LegacyPlannedInvestigationTask[] {
   const sorted = [...new Set(changedFiles)].sort((a, b) => a.localeCompare(b));
   if (sorted.length === 0) {
     return [];
