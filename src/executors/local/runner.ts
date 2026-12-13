@@ -8,6 +8,7 @@ import {
   type InvestigatorSubmission,
   type ReviewProgressSnapshot,
   type ReviewReport,
+  type ReviewTarget,
   type RunManifest,
   type TokenUsage,
   type ValidatorSubmission,
@@ -32,6 +33,7 @@ export interface LocalReviewRunOptions {
   repoRoot: string;
   outputRoot?: string;
   runId?: string;
+  target?: ReviewTarget;
   baseRef?: string;
   maxConcurrency?: number;
   workerTimeoutMs?: number;
@@ -127,7 +129,13 @@ export async function runLocalReview(
   const snapshot = await freezeGitSnapshot({
     repoRoot: options.repoRoot,
     runDir,
+    target: options.target,
     baseRef: options.baseRef,
+  });
+
+  await writeJsonAtomic(path.join(runDir, "diff.json"), {
+    files: snapshot.parsedDiff.files,
+    anchors: snapshot.parsedDiff.anchors,
   });
 
   const manifest: RunManifest = {
@@ -202,6 +210,8 @@ export async function runLocalReview(
           scopes: plan.scopes,
           snapshot: snapshot.info,
           diff: snapshot.diffText,
+          anchoredDiff: snapshot.parsedDiff.anchoredDiff,
+          anchors: snapshot.parsedDiff.anchors,
         },
       };
     });
@@ -261,6 +271,8 @@ export async function runLocalReview(
           contextPacket: {
             snapshot: snapshot.info,
             diff: snapshot.diffText,
+            anchoredDiff: snapshot.parsedDiff.anchoredDiff,
+            anchors: snapshot.parsedDiff.anchors,
             candidate,
           },
           candidate,
@@ -317,6 +329,7 @@ export async function runLocalReview(
     status: finalStatus,
     candidates,
     decisions,
+    anchorById: snapshot.parsedDiff.anchorById,
     usage: totalUsage,
     startedAt,
     finishedAt,

@@ -221,9 +221,13 @@ describe("Coordinator extension commands & JSONL framing", () => {
     expect(events.has("session_shutdown")).toBe(true);
 
     expect(parseReviewCommandArgs("--base origin/main --concurrency 4")).toEqual({
+      target: { kind: "base", baseRef: "origin/main" },
       baseRef: "origin/main",
       maxConcurrency: 4,
     });
+    expect(parseReviewCommandArgs("--staged --base main").error).toContain(
+      "Incompatible target flags",
+    );
     expect(parseReviewCommandArgs("--unknown").error).toContain("Unknown argument");
   });
 

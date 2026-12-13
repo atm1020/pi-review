@@ -158,11 +158,63 @@ export const StartupVerificationSchema = z.object({
 });
 export type StartupVerification = z.infer<typeof StartupVerificationSchema>;
 
+export const ReviewTargetSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("working") }),
+  z.object({ kind: z.literal("staged") }),
+  z.object({ kind: z.literal("base"), baseRef: z.string().min(1) }),
+  z.object({ kind: z.literal("commit"), rev: z.string().min(1) }),
+]);
+export type ReviewTarget = z.infer<typeof ReviewTargetSchema>;
+
+export const DiffAnchorSchema = z.object({
+  id: z.string().min(1),
+  hunkId: z.string().min(1),
+  oldPath: z.string().min(1),
+  newPath: z.string().min(1),
+  oldLine: z.number().int().positive().nullable(),
+  newLine: z.number().int().positive().nullable(),
+  side: z.enum(["LEFT", "RIGHT"]),
+  kind: z.enum(["add", "delete", "context"]),
+  contentHash: z.string().min(1),
+});
+export type DiffAnchor = z.infer<typeof DiffAnchorSchema>;
+
+export const DiffHunkSchema = z.object({
+  id: z.string().min(1),
+  oldStart: z.number().int().nonnegative(),
+  oldCount: z.number().int().nonnegative(),
+  newStart: z.number().int().nonnegative(),
+  newCount: z.number().int().nonnegative(),
+  header: z.string(),
+  anchorIds: z.array(z.string()),
+});
+export type DiffHunk = z.infer<typeof DiffHunkSchema>;
+
+export const DiffFileEntrySchema = z.object({
+  status: z.enum(["added", "modified", "deleted", "renamed", "copied", "typechange"]),
+  oldPath: z.string().min(1),
+  newPath: z.string().min(1),
+  isBinary: z.boolean(),
+  isSubmodule: z.boolean(),
+  hasCrlf: z.boolean(),
+  missingFinalNewlineOld: z.boolean(),
+  missingFinalNewlineNew: z.boolean(),
+  hunks: z.array(DiffHunkSchema),
+});
+export type DiffFileEntry = z.infer<typeof DiffFileEntrySchema>;
+
+export const ParsedDiffSchema = z.object({
+  files: z.array(DiffFileEntrySchema),
+  anchors: z.array(DiffAnchorSchema),
+});
+export type ParsedDiff = z.infer<typeof ParsedDiffSchema>;
+
 export const ReviewCommentSchema = z.object({
   id: z.string().min(1),
   fingerprint: z.string().min(1),
-  anchorId: z.string().min(1),
-  location: LocationSchema,
+  kind: z.enum(["inline", "summary"]).default("inline"),
+  anchorId: z.string().min(1).nullable(),
+  location: LocationSchema.nullable(),
   severity: SeveritySchema,
   body: z.string().min(1),
   evidence: z.array(EvidenceRefSchema),
@@ -175,8 +227,11 @@ export const SnapshotInfoSchema = z.object({
   kind: z.enum(["working", "staged", "base", "commit"]),
   id: z.string().min(1),
   baseRef: z.string().min(1),
+  mergeBase: z.string().min(1).optional(),
   targetRef: z.string().min(1),
+  localEditsExcluded: z.boolean().default(false),
   changedFiles: z.array(z.string()),
+  fileHashes: z.record(z.string(), z.string()).default({}),
 });
 export type SnapshotInfo = z.infer<typeof SnapshotInfoSchema>;
 

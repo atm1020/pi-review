@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { ReviewProgressSnapshot } from "../contracts/index.js";
+import type { ReviewProgressSnapshot, ReviewTarget } from "../contracts/index.js";
 import { PiWorkerAdapter } from "../executors/local/pi-worker-adapter.js";
 import {
   runLocalReview,
@@ -13,6 +13,7 @@ interface ActiveRunState {
 }
 
 export interface ParsedReviewArgs {
+  target?: ReviewTarget;
   baseRef?: string;
   model?: string;
   provider?: string;
@@ -24,15 +25,27 @@ export interface ParsedReviewArgs {
 export function parseReviewCommandArgs(rawArgs: string): ParsedReviewArgs {
   const tokens = rawArgs.trim().length > 0 ? rawArgs.trim().split(/\s+/) : [];
   const parsed: ParsedReviewArgs = {};
+  let staged = false;
+  let baseRef: string | undefined;
+  let commitRev: string | undefined;
 
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
-    if (token === "--base") {
+    if (token === "--staged") {
+      staged = true;
+    } else if (token === "--base") {
       const val = tokens[i + 1];
       if (!val || val.startsWith("--")) {
         return { error: "Missing value for --base" };
       }
-      parsed.baseRef = val;
+      baseRef = val;
+      i += 1;
+    } else if (token === "--commit") {
+      const val = tokens[i + 1];
+      if (!val || val.startsWith("--")) {
+        return { error: "Missing value for --commit" };
+      }
+      commitRev = val;
       i += 1;
     } else if (token === "--model") {
       const val = tokens[i + 1];
@@ -63,6 +76,26 @@ export function parseReviewCommandArgs(rawArgs: string): ParsedReviewArgs {
     }
   }
 
+  const targetFlagsCount =
+    (staged ? 1 : 0) + (baseRef ? 1 : 0) + (commitRev ? 1 : 0);
+  if (targetFlagsCount > 1) {
+    return {
+      error:
+        "Incompatible target flags: specify at most one of --staged, --base <ref>, or --commit <rev>.",
+    };
+  }
+
+  if (staged) {
+    parsed.target = { kind: "staged" };
+  } else if (baseRef) {
+    parsed.target = { kind: "base", baseRef };
+    parsed.baseRef = baseRef;
+  } else if (commitRev) {
+    parsed.target = { kind: "commit", rev: commitRev };
+  } else {
+    parsed.target = { kind: "working" };
+  }
+
   return parsed;
 }
 
@@ -86,7 +119,8 @@ export default function reviewCoordinatorExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("review", {
-    description: "Run local multi-agent code review (--base <ref> [--model <id>] [--concurrency <n>])",
+    description:
+      "Run local multi-agent code review ([--staged | --base <ref> | --commit <rev>] [--model <id>] [--concurrency <n>])",
     handler: async (args: string, ctx: ExtensionContext) => {
       if (activeRun) {
         ctx.ui.notify(
@@ -121,16 +155,25 @@ export default function reviewCoordinatorExtension(pi: ExtensionAPI): void {
       };
       activeRun = state;
 
+      const targetLabel =
+        parsed.target?.kind === "base"
+          ? `against ${parsed.target.baseRef}`
+          : parsed.target?.kind === "staged"
+            ? "(staged index)"
+            : parsed.target?.kind === "commit"
+              ? `for commit ${parsed.target.rev}`
+              : "(working tree)";
+
       ctx.ui.setStatus("pi-review", "review: starting...");
       ctx.ui.notify(
-        `Started local code review${parsed.baseRef ? ` against ${parsed.baseRef}` : " (working tree)"}. Parent session remains interactive.`,
+        `Started local code review ${targetLabel}. Parent session remains interactive.`,
         "info",
       );
 
       // Run asynchronously so the parent Pi session stays responsive.
       state.promise = runLocalReview({
         repoRoot: ctx.cwd,
-        baseRef: parsed.baseRef,
+        target: parsed.target,
         maxConcurrency: parsed.maxConcurrency ?? 4,
         adapter,
         signal: controller.signal,
@@ -142,8 +185,11 @@ export default function reviewCoordinatorExtension(pi: ExtensionAPI): void {
         .then((outcome) => {
           lastOutcome = outcome;
           ctx.ui.setStatus("pi-review", undefined);
+          const localNotice = outcome.report.snapshot.localEditsExcluded
+            ? " (uncommitted local edits were excluded)"
+            : "";
           ctx.ui.notify(
-            `Review ${outcome.runId} ${outcome.report.status}: ${outcome.report.comments.length} accepted finding(s) (${outcome.report.candidates.length} candidate(s)). Report: ${outcome.reportPath}`,
+            `Review ${outcome.runId} ${outcome.report.status}${localNotice}: ${outcome.report.comments.length} accepted finding(s) (${outcome.report.candidates.length} candidate(s)). Report: ${outcome.reportPath}`,
             outcome.report.status === "complete" ? "info" : "warning",
           );
         })

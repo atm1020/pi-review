@@ -2,8 +2,10 @@ import {
   SCHEMA_VERSION,
   type Candidate,
   type CandidateDecision,
+  type DiffAnchor,
   type EvidenceRef,
   type InvestigatorSubmission,
+  type Location,
   type ReviewComment,
   type ReviewReport,
   type SnapshotInfo,
@@ -233,12 +235,25 @@ export function decideCandidate(
   };
 }
 
+export function resolveAnchorLocation(anchor: DiffAnchor): Location {
+  const line = anchor.side === "LEFT" ? anchor.oldLine : anchor.newLine;
+  const resolvedLine = line ?? anchor.newLine ?? anchor.oldLine ?? 1;
+  return {
+    oldPath: anchor.oldPath,
+    newPath: anchor.newPath,
+    side: anchor.side,
+    startLine: resolvedLine,
+    endLine: resolvedLine,
+  };
+}
+
 export function buildReviewReport(params: {
   runId: string;
   snapshot: SnapshotInfo;
   status: ReviewReport["status"];
   candidates: readonly Candidate[];
   decisions: readonly CandidateDecision[];
+  anchorById?: ReadonlyMap<string, DiffAnchor>;
   usage: TokenUsage;
   startedAt: string;
   finishedAt: string;
@@ -254,11 +269,30 @@ export function buildReviewReport(params: {
   for (const candidate of params.candidates) {
     const decision = decisionById.get(candidate.id);
     if (decision?.decision === "accepted") {
+      let kind: ReviewComment["kind"] = "inline";
+      let anchorId: string | null = candidate.anchorId;
+      let location: Location | null = candidate.location;
+
+      if (params.anchorById) {
+        const matched = params.anchorById.get(candidate.anchorId);
+        if (matched) {
+          kind = "inline";
+          anchorId = matched.id;
+          location = resolveAnchorLocation(matched);
+        } else {
+          // Inline position unavailable in snapshot anchor map -> fall back to summary comment
+          kind = "summary";
+          anchorId = null;
+          location = null;
+        }
+      }
+
       comments.push({
         id: `F${String(commentIndex++).padStart(3, "0")}`,
         fingerprint: candidate.fingerprint,
-        anchorId: candidate.anchorId,
-        location: candidate.location,
+        kind,
+        anchorId,
+        location,
         severity: candidate.severity,
         body: candidate.body,
         evidence: candidate.evidence,

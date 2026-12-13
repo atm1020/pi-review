@@ -65,6 +65,9 @@ emit({
 
 if (task.role === "investigator") {
   const lens = task.contextPacket?.lens ?? "general";
+  const anchors = Array.isArray(task.contextPacket?.anchors) ? task.contextPacket.anchors : [];
+  const firstAdd = anchors.find((a) => a.kind === "add") ?? anchors[0];
+  const anchorId = firstAdd?.id ?? "A0001";
   const submission = {
     schemaVersion: "1.0",
     kind: "investigation",
@@ -76,7 +79,7 @@ if (task.role === "investigator") {
         fingerprint: "invoice-null-customer",
         title: "Nullable customer dereferenced in invoice generation",
         severity: "high",
-        anchorId: "A002",
+        anchorId,
         location: {
           oldPath: "src/customer.ts",
           newPath: "src/customer.ts",
