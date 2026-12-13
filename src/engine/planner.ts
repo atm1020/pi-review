@@ -191,6 +191,42 @@ function groupEligibleFiles(
     }
   }
 
+  // Connect co-changed sibling config/schema/i18n files sharing a stem (e.g.
+  // messages_en.json + messages_zh.json, invoice.ts + invoice.schema.json).
+  // Never merge unrelated source files across different directories just for sharing a basename (e.g. modA/service.ts + modB/service.ts).
+  const LOCALE_SUFFIX_RE =
+    /[_-](?:en|zh|fr|de|es|ja|ko|pt|ru|it|nl|pl|sv|tr|ar|hi)(?:[_-][a-z]{2})?$/;
+  const COMPANION_EXT_RE =
+    /\.(?:schema|config)\.[^.]+$|\.(?:json|ya?ml|toml|properties|proto|graphql|gql)$/;
+
+  const bySiblingFamily = new Map<
+    string,
+    Array<{ file: string; isCompanionOrLocale: boolean }>
+  >();
+  for (const file of sorted) {
+    const base = path.posix.basename(file).toLowerCase();
+    const withoutExt = base
+      .replace(/\.(?:schema|config|spec|test|d)\.[^.]+$/, "")
+      .replace(/\.[^.]+$/, "");
+    const hasLocale = LOCALE_SUFFIX_RE.test(withoutExt);
+    const stem = withoutExt.replace(LOCALE_SUFFIX_RE, "");
+    const isCompanionOrLocale = hasLocale || COMPANION_EXT_RE.test(base);
+    if (stem.length >= 3 && stem !== "index" && stem !== "main" && stem !== "app") {
+      const list = bySiblingFamily.get(stem) ?? [];
+      list.push({ file, isCompanionOrLocale });
+      bySiblingFamily.set(stem, list);
+    }
+  }
+  for (const famFiles of bySiblingFamily.values()) {
+    const hasCompanion = famFiles.some((f) => f.isCompanionOrLocale);
+    if (hasCompanion && famFiles.length > 1 && famFiles.length <= 6) {
+      const first = famFiles[0]!.file;
+      for (let i = 1; i < famFiles.length; i += 1) {
+        union(first, famFiles[i]!.file);
+      }
+    }
+  }
+
   // Group files in the same directory when not already linked elsewhere
   const byDir = new Map<string, string[]>();
   for (const file of sorted) {

@@ -201,3 +201,9 @@ export function buildReviewReport(params: {
     errors: [...params.errors],
   };
 }
+
+export {
+  buildWorkerInstructions,
+  buildWorkerSystemPrompt,
+} from "./prompts.js";
+export { resolveBuiltInRules } from "./rules.js";

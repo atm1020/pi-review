@@ -189,11 +189,15 @@ const SUPPORTED_BASENAMES: Record<string, string> = {
   ".env.example": "dotenv",
 };
 
+export const DEFAULT_MAX_CHANGED_LINES_PER_FILE = 1000;
+
 export interface ClassifyChangedFilesOptions {
   snapshotId: string;
   parsedDiff: ParsedDiff;
   /** Optional map of file path -> file text (used to detect generated headers). */
   fileContents?: ReadonlyMap<string, string>;
+  /** Per-file changed-line gate (added + deleted). Files exceeding this are excluded as `large_diff`. */
+  maxChangedLinesPerFile?: number;
 }
 
 export function detectLanguage(filePath: string): string | undefined {
@@ -218,6 +222,7 @@ function classifySingleFile(
   entry: DiffFileEntry,
   counts: { added: number; deleted: number },
   content: string | undefined,
+  maxChangedLinesPerFile: number,
 ): FileDisposition {
   const canonicalPath = entry.newPath || entry.oldPath;
   const normalized = canonicalPath.replace(/\\/g, "/");
@@ -314,6 +319,17 @@ function classifySingleFile(
     };
   }
 
+  const changedLines = counts.added + counts.deleted;
+  if (maxChangedLinesPerFile > 0 && changedLines > maxChangedLinesPerFile) {
+    return {
+      ...baseRecord,
+      disposition: "excluded",
+      exclusionReason: "large_diff",
+      language,
+      reason: `Diff exceeds per-file limit (${changedLines} changed lines > ${maxChangedLinesPerFile})`,
+    };
+  }
+
   return {
     ...baseRecord,
     disposition: "eligible",
@@ -355,12 +371,16 @@ export function classifyChangedFiles(
     return aPath.localeCompare(bPath);
   });
 
+  const maxChangedLinesPerFile =
+    options.maxChangedLinesPerFile ?? DEFAULT_MAX_CHANGED_LINES_PER_FILE;
+
   const excludedByReason: Record<ExclusionReason, number> = {
     generated: 0,
     lockfile: 0,
     dependency: 0,
     binary: 0,
     submodule: 0,
+    large_diff: 0,
   };
 
   const files: FileDisposition[] = [];
@@ -372,7 +392,12 @@ export function classifyChangedFiles(
     const canonicalPath = entry.newPath || entry.oldPath;
     const counts = lineCounts.get(canonicalPath) ?? { added: 0, deleted: 0 };
     const content = options.fileContents?.get(canonicalPath);
-    const disposition = classifySingleFile(entry, counts, content);
+    const disposition = classifySingleFile(
+      entry,
+      counts,
+      content,
+      maxChangedLinesPerFile,
+    );
     files.push(disposition);
 
     if (disposition.disposition === "eligible") {

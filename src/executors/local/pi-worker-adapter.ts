@@ -6,13 +6,14 @@ import { fileURLToPath } from "node:url";
 import {
   StartupVerificationSchema,
   WorkerSubmissionSchema,
+  type InvestigationLens,
   type StartupVerification,
   type TokenUsage,
   type WorkerProcessResult,
   type WorkerSubmission,
   type WorkerTaskInput,
 } from "../../contracts/index.js";
-import { emptyTokenUsage } from "../../engine/index.js";
+import { buildWorkerSystemPrompt, emptyTokenUsage } from "../../engine/index.js";
 import { IncrementalJsonlParser } from "./jsonl.js";
 import { BoundedTextSink, redactSecrets } from "./redaction.js";
 import {
@@ -242,10 +243,17 @@ export function buildPiWorkerArgs(
     config.workerExtensionPath ?? DEFAULT_WORKER_EXTENSION_PATH;
   const piBinary = config.piBinary ?? "pi";
 
+  const lens =
+    typeof task.contextPacket?.lens === "string"
+      ? (task.contextPacket.lens as InvestigationLens)
+      : undefined;
+  const systemPrompt =
+    task.systemPrompt ?? buildWorkerSystemPrompt(task.role, lens);
+
   const prompt =
     task.role === "investigator"
-      ? "Investigate the assigned task using review_context, review_read, and review_search, then submit one complete result via review_submit."
-      : "Validate the assigned candidate independently using review_context, review_read, and review_search, then submit one complete verdict via review_submit.";
+      ? `Investigate the assigned task (${lens ?? "correctness"} lens) using review_context, review_read, and review_search, then submit one complete result via review_submit.`
+      : `Validate the assigned candidate independently (${task.role}) using review_context, review_read, and review_search, then submit one complete verdict via review_submit.`;
 
   const piArgs: string[] = [
     "--mode",
@@ -259,6 +267,8 @@ export function buildPiWorkerArgs(
     "--no-themes",
     "--no-approve",
     "--no-builtin-tools",
+    "--system-prompt",
+    systemPrompt,
     "--agent-dir",
     config.agentDir ?? isolatedAgentDir,
     "--extension",

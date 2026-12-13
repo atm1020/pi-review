@@ -208,6 +208,7 @@ describe("Milestone 3: File dispositions & coverage accounting (coverage.json)",
       dependency: 1,
       binary: 1,
       submodule: 1,
+      large_diff: 0,
     });
     expect(coverage.eligibleFiles).toEqual(["src/customer.ts"]);
     expect(coverage.unsupportedFiles).toEqual(["docs/architecture.svg"]);

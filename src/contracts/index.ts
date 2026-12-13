@@ -245,6 +245,7 @@ export const WorkerTaskInputSchema = z.object({
   startupCheckPath: z.string().min(1),
   allowedFiles: z.array(z.string().min(1)),
   expectedTools: z.array(z.string().min(1)),
+  systemPrompt: z.string().min(1).optional(),
   instructions: z.string().min(1),
   contextPacket: z.record(z.string(), z.unknown()),
   candidate: CandidateSchema.optional(),
@@ -329,6 +330,7 @@ export const ExclusionReasonSchema = z.enum([
   "dependency",
   "binary",
   "submodule",
+  "large_diff",
 ]);
 export type ExclusionReason = z.infer<typeof ExclusionReasonSchema>;
 
@@ -362,6 +364,7 @@ export const CoverageReportSchema = z.object({
     dependency: z.number().int().nonnegative(),
     binary: z.number().int().nonnegative(),
     submodule: z.number().int().nonnegative(),
+    large_diff: z.number().int().nonnegative().default(0),
   }),
   files: z.array(FileDispositionSchema),
   eligibleFiles: z.array(z.string().min(1)),

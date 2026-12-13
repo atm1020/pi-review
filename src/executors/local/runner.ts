@@ -47,11 +47,14 @@ import {
   addTokenUsage,
   buildReviewReport,
   buildTieBreakerClaims,
+  buildWorkerInstructions,
+  buildWorkerSystemPrompt,
   classifyChangedFiles,
   decideCandidate,
   deduplicateFindings,
   emptyTokenUsage,
   planReview,
+  resolveBuiltInRules,
   type FilePlanningEvidence,
   type PlanningLimits,
 } from "../../engine/index.js";
@@ -127,16 +130,15 @@ export function generateRunId(): string {
 }
 
 function buildRoleInstructions(role: WorkerRole, lens?: string): string {
-  switch (role) {
-    case "investigator":
-      return `You are an independent code review investigator (lens: ${lens ?? "general"}). Inspect the frozen snapshot using review_context, review_read, and review_search. Submit structured findings via review_submit (including symbol, trigger, effect, valid anchorId, and verified evidence lines). Never invent line numbers or unverified claims.`;
-    case "evidence_validator":
-      return "You are an independent evidence validator. Verify whether the candidate defect is reachable, introduced by this change, and supported by concrete source lines in the frozen snapshot. Submit your verdict via review_submit.";
-    case "adversarial_validator":
-      return "You are an independent adversarial validator. Actively search for guards, unreachable paths, intentional behavior, or pre-existing conditions that disprove the candidate claim. Submit your verdict via review_submit.";
-    case "tie_breaker":
-      return "You are an independent tie-breaker validator. Resolve the competing technical claims using verifiable source evidence in the frozen snapshot. Submit your verdict via review_submit.";
-  }
+  return buildWorkerInstructions(
+    role,
+    lens as
+      | "correctness"
+      | "regression"
+      | "data_integrity"
+      | "api_compatibility"
+      | undefined,
+  );
 }
 
 function resolveCeilings(options: LocalReviewRunOptions): PilotCeilings {
@@ -340,7 +342,9 @@ export async function runLocalReview(
         snapshot,
         scopes: bundle.scopes,
         referenceProvider: options.referenceProvider,
-        trustedRules: options.trustedRules,
+        trustedRules: resolveBuiltInRules(bundle.scopes, {
+          extraTrustedRules: options.trustedRules,
+        }),
         budget: options.contextBudget,
       });
       contextPackets[bundle.bundleId] = packet;
@@ -507,6 +511,7 @@ export async function runLocalReview(
         startupCheckPath: path.join(attemptDir, "startup-check.json"),
         allowedFiles: snapshot.allTargetFiles,
         expectedTools: [...EXPECTED_WORKER_TOOLS],
+        systemPrompt: buildWorkerSystemPrompt("investigator", plannedTask.lens),
         instructions: buildRoleInstructions("investigator", plannedTask.lens),
         contextPacket: {
           lens: plannedTask.lens,
@@ -558,6 +563,7 @@ export async function runLocalReview(
         startupCheckPath: path.join(attemptDir, "startup-check.json"),
         allowedFiles: snapshot.allTargetFiles,
         expectedTools: [...EXPECTED_WORKER_TOOLS],
+        systemPrompt: buildWorkerSystemPrompt(role),
         instructions: buildRoleInstructions(role),
         contextPacket,
         candidate,
