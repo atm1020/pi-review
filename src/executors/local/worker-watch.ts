@@ -6,7 +6,7 @@ import type {
   WorkerSubmission,
   WorkerTaskInput,
 } from "../../contracts/index.js";
-import { emptyTokenUsage } from "../../engine/index.js";
+import { addTokenUsage, emptyTokenUsage } from "../../engine/index.js";
 import type { WorkerStreamEvent } from "./types.js";
 
 export type WatchedWorkerStatus =
@@ -33,6 +33,16 @@ export interface WatchLogEntry {
   text: string;
 }
 
+export interface WatchToolCallRecord {
+  toolCallId: string;
+  toolName: string;
+  argsSummary: string;
+  status: "running" | "ok" | "error";
+  startedAt: number;
+  finishedAt?: number;
+  durationMs?: number;
+}
+
 export interface WatchedWorkerState {
   taskId: string;
   role: WorkerRole;
@@ -42,21 +52,39 @@ export interface WatchedWorkerState {
   scopes: string[];
   candidateId?: string;
   activeTool?: string;
+  activeToolArgs?: string;
   startedAt?: number;
   finishedAt?: number;
   usage: TokenUsage;
   error?: string;
   submissionSummary?: string;
+  toolCalls: WatchToolCallRecord[];
   logs: WatchLogEntry[];
 }
 
 export type WatchStoreListener = () => void;
 
 const DEFAULT_MAX_LOG_ENTRIES = 400;
+const DEFAULT_MAX_TOOL_CALLS = 100;
 
 function compactArgs(args: unknown): string {
   if (!args || typeof args !== "object") return "";
   const obj = args as Record<string, unknown>;
+
+  // Friendlier formatting for review_read & review_search
+  if (typeof obj.path === "string" && typeof obj.revision === "string") {
+    const range =
+      typeof obj.startLine === "number" || typeof obj.endLine === "number"
+        ? `:${obj.startLine ?? 1}-${obj.endLine ?? ""}`
+        : "";
+    return `${obj.revision}:${obj.path}${range}`;
+  }
+  if (typeof obj.query === "string") {
+    const rev = typeof obj.revision === "string" ? `${obj.revision} ` : "";
+    const q = obj.query.length > 40 ? `${obj.query.slice(0, 37)}...` : obj.query;
+    return `${rev}"${q}"`;
+  }
+
   const parts: string[] = [];
   for (const [k, v] of Object.entries(obj)) {
     if (k === "payload") {
@@ -70,7 +98,9 @@ function compactArgs(args: unknown): string {
           : `"${v}"`
         : JSON.stringify(v);
     if (serialized !== undefined) {
-      parts.push(`${k}=${serialized.length > 56 ? `${serialized.slice(0, 53)}...` : serialized}`);
+      parts.push(
+        `${k}=${serialized.length > 56 ? `${serialized.slice(0, 53)}...` : serialized}`,
+      );
     }
   }
   return parts.join(", ");
@@ -88,10 +118,36 @@ function summarizeSubmission(submission: WorkerSubmission): string {
   return `validation(${submission.role}): ${submission.status} (introduced=${submission.introducedByChange}, evidence=${submission.evidence.length}, counter=${submission.counterevidence.length})`;
 }
 
+function extractUsageFromEvent(ev: Record<string, unknown>): TokenUsage | null {
+  let raw: unknown;
+  if (ev.type === "message_update" && typeof ev.usage === "object" && ev.usage !== null) {
+    raw = ev.usage;
+  } else if (
+    ev.type === "message_end" &&
+    typeof ev.message === "object" &&
+    ev.message !== null
+  ) {
+    raw = (ev.message as Record<string, unknown>).usage;
+  }
+  if (!raw || typeof raw !== "object") return null;
+  const u = raw as Record<string, unknown>;
+  const cost =
+    typeof u.cost === "object" && u.cost !== null
+      ? (u.cost as Record<string, unknown>)
+      : undefined;
+  return {
+    input: typeof u.input === "number" ? u.input : 0,
+    output: typeof u.output === "number" ? u.output : 0,
+    cacheRead: typeof u.cacheRead === "number" ? u.cacheRead : 0,
+    cacheWrite: typeof u.cacheWrite === "number" ? u.cacheWrite : 0,
+    totalTokens: typeof u.totalTokens === "number" ? u.totalTokens : 0,
+    costTotal: typeof cost?.total === "number" ? cost.total : 0,
+  };
+}
+
 /**
- * Live + post-mortem store of worker activity across investigators and validators.
- * Consumes `WorkerStreamEvent`s during an active run or hydrates from saved
- * `tasks/<taskId>/attempt-<n>/` artifacts on disk.
+ * Live + post-mortem store of worker activity, token usage, and tool calls
+ * across investigators and validators.
  */
 export class WorkerWatchStore {
   private readonly workers = new Map<string, WatchedWorkerState>();
@@ -100,11 +156,17 @@ export class WorkerWatchStore {
   private readonly textBuffers = new Map<string, Map<number, string>>();
   private readonly thinkingBuffers = new Map<string, Map<number, string>>();
   private readonly maxLogEntries: number;
+  private readonly maxToolCalls: number;
+  private toolSeq = 0;
   readonly runId: string;
 
-  constructor(runId: string, options?: { maxLogEntries?: number }) {
+  constructor(
+    runId: string,
+    options?: { maxLogEntries?: number; maxToolCalls?: number },
+  ) {
     this.runId = runId;
     this.maxLogEntries = options?.maxLogEntries ?? DEFAULT_MAX_LOG_ENTRIES;
+    this.maxToolCalls = options?.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS;
   }
 
   subscribe(listener: WatchStoreListener): () => void {
@@ -130,6 +192,7 @@ export class WorkerWatchStore {
         status: "queued",
         scopes: [],
         usage: emptyTokenUsage(),
+        toolCalls: [],
         logs: [],
       };
       this.workers.set(taskId, worker);
@@ -140,7 +203,12 @@ export class WorkerWatchStore {
     return worker;
   }
 
-  private appendLog(worker: WatchedWorkerState, kind: WatchLogKind, text: string, timestamp = Date.now()): void {
+  private appendLog(
+    worker: WatchedWorkerState,
+    kind: WatchLogKind,
+    text: string,
+    timestamp = Date.now(),
+  ): void {
     const cleaned = text.replace(/\r/g, "").trimEnd();
     if (!cleaned) return;
     for (const line of cleaned.split("\n")) {
@@ -151,7 +219,11 @@ export class WorkerWatchStore {
     }
   }
 
-  registerPlannedTask(task: Pick<WorkerTaskInput, "taskId" | "role" | "attempt" | "candidate"> & { scopes?: string[] }): void {
+  registerPlannedTask(
+    task: Pick<WorkerTaskInput, "taskId" | "role" | "attempt" | "candidate"> & {
+      scopes?: string[];
+    },
+  ): void {
     const worker = this.ensureWorker(task.taskId, task.role, task.attempt);
     if (task.scopes && task.scopes.length > 0) {
       worker.scopes = [...task.scopes];
@@ -199,8 +271,11 @@ export class WorkerWatchStore {
         worker.status = r.status;
         worker.attempt = r.attempt;
         worker.finishedAt = r.finishedAt;
-        worker.usage = r.usage;
+        if (r.usage.totalTokens >= worker.usage.totalTokens) {
+          worker.usage = r.usage;
+        }
         worker.activeTool = undefined;
+        worker.activeToolArgs = undefined;
         worker.error = r.error;
         if (r.submission) {
           worker.submissionSummary = summarizeSubmission(r.submission);
@@ -212,7 +287,7 @@ export class WorkerWatchStore {
         this.appendLog(
           worker,
           "lifecycle",
-          `Finished (${r.status}) in ${(r.durationMs / 1000).toFixed(1)}s · tokens=${r.usage.totalTokens}`,
+          `Finished (${r.status}) in ${(r.durationMs / 1000).toFixed(1)}s · tokens=${worker.usage.totalTokens} · tools=${worker.toolCalls.length}`,
           r.finishedAt,
         );
         break;
@@ -224,30 +299,80 @@ export class WorkerWatchStore {
 
   private handlePiEvent(worker: WatchedWorkerState, ev: Record<string, unknown>): void {
     const type = typeof ev.type === "string" ? ev.type : "";
+    const now = Date.now();
+
+    const maybeUsage = extractUsageFromEvent(ev);
+    if (maybeUsage && maybeUsage.totalTokens >= worker.usage.totalTokens) {
+      worker.usage = maybeUsage;
+    }
 
     if (type === "tool_execution_start") {
       const toolName = typeof ev.toolName === "string" ? ev.toolName : "tool";
+      const toolCallId =
+        typeof ev.toolCallId === "string"
+          ? ev.toolCallId
+          : `tc-${++this.toolSeq}`;
       const argsSummary = compactArgs(ev.args);
       worker.activeTool = toolName;
-      this.appendLog(
-        worker,
-        "tool_start",
-        `▶ ${toolName}(${argsSummary})`,
-      );
+      worker.activeToolArgs = argsSummary;
+
+      worker.toolCalls.push({
+        toolCallId,
+        toolName,
+        argsSummary,
+        status: "running",
+        startedAt: now,
+      });
+      if (worker.toolCalls.length > this.maxToolCalls) {
+        worker.toolCalls.splice(0, worker.toolCalls.length - this.maxToolCalls);
+      }
+
+      this.appendLog(worker, "tool_start", `▶ ${toolName}(${argsSummary})`, now);
       return;
     }
 
     if (type === "tool_execution_end") {
       const toolName = typeof ev.toolName === "string" ? ev.toolName : "tool";
+      const toolCallId = typeof ev.toolCallId === "string" ? ev.toolCallId : undefined;
       const isError = ev.isError === true;
-      const durationMs = typeof ev.durationMs === "number" ? ` (${ev.durationMs}ms)` : "";
+      const durationMs = typeof ev.durationMs === "number" ? ev.durationMs : undefined;
+
+      // Update matching tool call record
+      let matched: WatchToolCallRecord | undefined;
+      if (toolCallId) {
+        for (let i = worker.toolCalls.length - 1; i >= 0; i -= 1) {
+          if (worker.toolCalls[i]?.toolCallId === toolCallId) {
+            matched = worker.toolCalls[i];
+            break;
+          }
+        }
+      }
+      if (!matched) {
+        for (let i = worker.toolCalls.length - 1; i >= 0; i -= 1) {
+          const rec = worker.toolCalls[i];
+          if (rec && rec.toolName === toolName && rec.status === "running") {
+            matched = rec;
+            break;
+          }
+        }
+      }
+      if (matched) {
+        matched.status = isError ? "error" : "ok";
+        matched.finishedAt = now;
+        matched.durationMs = durationMs ?? Math.max(0, now - matched.startedAt);
+      }
+
       if (worker.activeTool === toolName) {
         worker.activeTool = undefined;
+        worker.activeToolArgs = undefined;
       }
+
+      const durLabel = durationMs !== undefined ? ` (${durationMs}ms)` : "";
       this.appendLog(
         worker,
         isError ? "error" : "tool_end",
-        `${isError ? "✗" : "✓"} ${toolName}${durationMs}`,
+        `${isError ? "✗" : "✓"} ${toolName}${durLabel}`,
+        now,
       );
       return;
     }
@@ -275,7 +400,7 @@ export class WorkerWatchStore {
             : this.textBuffers.get(worker.taskId)?.get(contentIndex) ?? "";
         this.textBuffers.get(worker.taskId)?.delete(contentIndex);
         if (content.trim()) {
-          this.appendLog(worker, "assistant", content);
+          this.appendLog(worker, "assistant", content, now);
         }
       } else if (subType === "thinking_delta" && typeof ame.delta === "string") {
         let map = this.thinkingBuffers.get(worker.taskId);
@@ -296,6 +421,7 @@ export class WorkerWatchStore {
             worker,
             "thinking",
             `💭 ${firstLine.length > 140 ? `${firstLine.slice(0, 137)}...` : firstLine}`,
+            now,
           );
         }
       }
@@ -305,7 +431,7 @@ export class WorkerWatchStore {
     if (type === "auto_retry_start") {
       const attempt = typeof ev.attempt === "number" ? ev.attempt : "?";
       const errMsg = typeof ev.errorMessage === "string" ? ev.errorMessage : "";
-      this.appendLog(worker, "error", `Retry #${attempt}: ${errMsg}`);
+      this.appendLog(worker, "error", `Retry #${attempt}: ${errMsg}`, now);
     }
   }
 
@@ -325,6 +451,22 @@ export class WorkerWatchStore {
 
   getWorker(taskId: string): WatchedWorkerState | undefined {
     return this.workers.get(taskId);
+  }
+
+  getTotalUsage(): TokenUsage {
+    let total = emptyTokenUsage();
+    for (const worker of this.workers.values()) {
+      total = addTokenUsage(total, worker.usage);
+    }
+    return total;
+  }
+
+  getTotalToolCalls(): number {
+    let count = 0;
+    for (const worker of this.workers.values()) {
+      count += worker.toolCalls.length;
+    }
+    return count;
   }
 }
 
@@ -386,7 +528,7 @@ export async function loadWatchStoreFromRunDir(runDir: string): Promise<WorkerWa
       scopes,
     });
 
-    // Replay saved JSONL events
+    // Replay saved JSONL events (also restores token usage & tool calls)
     try {
       const rawEvents = await readFile(path.join(attemptDir, "events.jsonl"), "utf8");
       for (const line of rawEvents.split("\n")) {
@@ -436,6 +578,8 @@ export async function loadWatchStoreFromRunDir(runDir: string): Promise<WorkerWa
         ? "succeeded"
         : "failed";
 
+    const hydratedUsage = store.getWorker(task.taskId)?.usage ?? emptyTokenUsage();
+
     store.handleEvent({
       type: "worker_finished",
       taskId: task.taskId,
@@ -446,7 +590,7 @@ export async function loadWatchStoreFromRunDir(runDir: string): Promise<WorkerWa
         role: task.role,
         status,
         submission: submission ?? undefined,
-        usage: emptyTokenUsage(),
+        usage: hydratedUsage,
         exitCode: status === "succeeded" ? 0 : 1,
         signal: null,
         startedAt: 0,

@@ -30,6 +30,7 @@ import {
   type ExportFormat,
 } from "../reporters/index.js";
 import {
+  renderLiveReviewWidget,
   renderWatchTextSummary,
   ReviewWatchComponent,
 } from "./watch-ui.js";
@@ -202,6 +203,21 @@ export async function listSavedRuns(outputRoot: string): Promise<SavedRunSummary
   return summaries;
 }
 
+function updateLiveWidget(
+  ctx: ExtensionContext,
+  state: ActiveRunState | null,
+): void {
+  const ui = ctx.ui as ExtensionContext["ui"] & {
+    setWidget?: (id: string, lines: string[] | undefined) => void;
+  };
+  if (typeof ui.setWidget !== "function") return;
+  if (!state) {
+    ui.setWidget("pi-review", undefined);
+    return;
+  }
+  ui.setWidget("pi-review", renderLiveReviewWidget(state.watchStore, state.progress));
+}
+
 function formatProgressLine(p: ReviewProgressSnapshot): string {
   const secs = (p.elapsedMs / 1000).toFixed(1);
   const roles = p.activeRoles.length > 0 ? p.activeRoles.join(",") : "idle";
@@ -338,6 +354,7 @@ export function createReviewCoordinatorExtension(
                 : "(working tree)";
 
         ctx.ui.setStatus("pi-review", "review: starting...");
+        updateLiveWidget(ctx, state);
         ctx.ui.notify(
           `Started local code review ${targetLabel}. Parent session remains interactive (use /review-watch to inspect live investigators & validators).`,
           "info",
@@ -357,14 +374,17 @@ export function createReviewCoordinatorExtension(
           onProgress: (progress) => {
             state.progress = progress;
             ctx.ui.setStatus("pi-review", formatProgressLine(progress));
+            updateLiveWidget(ctx, state);
           },
           onWorkerEvent: (ev) => {
             state.watchStore.handleEvent(ev);
+            updateLiveWidget(ctx, state);
           },
         })
           .then((outcome) => {
             lastOutcome = outcome;
             ctx.ui.setStatus("pi-review", undefined);
+            updateLiveWidget(ctx, null);
             ctx.ui.notify(
               renderTerminalSummary({
                 report: outcome.report,
@@ -379,6 +399,7 @@ export function createReviewCoordinatorExtension(
           })
           .catch((err: unknown) => {
             ctx.ui.setStatus("pi-review", undefined);
+            updateLiveWidget(ctx, null);
             const message = err instanceof Error ? err.message : String(err);
             ctx.ui.notify(`Review failed: ${message}`, "error");
           })
@@ -684,6 +705,7 @@ export function createReviewCoordinatorExtension(
         lastWatchStore = watchStore;
 
         ctx.ui.setStatus("pi-review", `review[${runId}]: resuming...`);
+        updateLiveWidget(ctx, state);
         ctx.ui.notify(
           `Resuming review run ${runId}. Parent session remains interactive (use /review-watch to inspect live workers).`,
           "info",
@@ -706,14 +728,17 @@ export function createReviewCoordinatorExtension(
           onProgress: (progress) => {
             state.progress = progress;
             ctx.ui.setStatus("pi-review", formatProgressLine(progress));
+            updateLiveWidget(ctx, state);
           },
           onWorkerEvent: (ev) => {
             state.watchStore.handleEvent(ev);
+            updateLiveWidget(ctx, state);
           },
         })
           .then((outcome) => {
             lastOutcome = outcome;
             ctx.ui.setStatus("pi-review", undefined);
+            updateLiveWidget(ctx, null);
             ctx.ui.notify(
               `${renderTerminalSummary({
                 report: outcome.report,
@@ -728,6 +753,7 @@ export function createReviewCoordinatorExtension(
           })
           .catch((err: unknown) => {
             ctx.ui.setStatus("pi-review", undefined);
+            updateLiveWidget(ctx, null);
             const message = err instanceof Error ? err.message : String(err);
             ctx.ui.notify(`Resume failed: ${message}`, "error");
           })
@@ -820,6 +846,7 @@ export function createReviewCoordinatorExtension(
         lastWatchStore = watchStore;
 
         ctx.ui.setStatus("pi-review", `reverify[${runId}]: starting...`);
+        updateLiveWidget(ctx, state);
         ctx.ui.notify(
           `Started reverification of ${runId} (reusing saved discovery evidence). Parent session remains interactive (use /review-watch to inspect live validators).`,
           "info",
@@ -838,14 +865,17 @@ export function createReviewCoordinatorExtension(
           onProgress: (progress) => {
             state.progress = progress;
             ctx.ui.setStatus("pi-review", formatProgressLine(progress));
+            updateLiveWidget(ctx, state);
           },
           onWorkerEvent: (ev) => {
             state.watchStore.handleEvent(ev);
+            updateLiveWidget(ctx, state);
           },
         })
           .then((outcome) => {
             lastOutcome = outcome;
             ctx.ui.setStatus("pi-review", undefined);
+            updateLiveWidget(ctx, null);
             ctx.ui.notify(
               renderTerminalSummary({
                 report: outcome.report,
@@ -861,6 +891,7 @@ export function createReviewCoordinatorExtension(
           })
           .catch((err: unknown) => {
             ctx.ui.setStatus("pi-review", undefined);
+            updateLiveWidget(ctx, null);
             const message = err instanceof Error ? err.message : String(err);
             ctx.ui.notify(`Reverification failed: ${message}`, "error");
           })

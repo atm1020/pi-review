@@ -7,6 +7,8 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { createReviewCoordinatorExtension } from "../src/coordinator/index.js";
 import {
+  formatTokenBreakdown,
+  renderLiveReviewWidget,
   renderWatchTextSummary,
   ReviewWatchComponent,
 } from "../src/coordinator/watch-ui.js";
@@ -114,6 +116,14 @@ describe("WorkerWatchStore & ReviewWatchComponent", () => {
 
     const inv = store.getWorker("inv-01-correctness")!;
     expect(inv.status).toBe("running");
+    expect(inv.toolCalls).toHaveLength(1);
+    expect(inv.toolCalls[0]).toMatchObject({
+      toolName: "review_read",
+      argsSummary: "target:src/customer.ts:1-20",
+      status: "ok",
+      durationMs: 14,
+    });
+    expect(store.getTotalToolCalls()).toBe(1);
     expect(inv.logs.some((l) => l.text.includes("review_read"))).toBe(true);
     expect(inv.logs.some((l) => l.text.includes("Found null return dereference."))).toBe(true);
   });
@@ -148,9 +158,44 @@ describe("WorkerWatchStore & ReviewWatchComponent", () => {
     });
 
     expect(comp.getSelectedWorker()?.taskId).toBe("inv-01-correctness");
-    const initialRender = comp.render(100).join("\n");
-    expect(initialRender).toContain("[1:● inv-01-correctness]");
+    const initialRender = comp.render(120).join("\n");
+    expect(initialRender).toContain("1:● inv-01-correctness");
     expect(initialRender).toContain("inv-02-regression");
+    expect(initialRender).toContain("Run totals:");
+    expect(initialRender).toContain("Tool Calls (0):");
+
+    // 't' cycles view mode: split -> tools -> log -> split
+    expect(comp.getViewMode()).toBe("split");
+    comp.handleInput("t");
+    expect(comp.getViewMode()).toBe("tools");
+    comp.handleInput("t");
+    expect(comp.getViewMode()).toBe("log");
+    comp.handleInput("t");
+    expect(comp.getViewMode()).toBe("split");
+
+    // Live widget renders aggregate tokens and active worker tool calls
+    store.handleEvent({
+      type: "usage_update",
+      taskId: "inv-01-correctness",
+      role: "investigator",
+      usage: { input: 1500, output: 300, cacheRead: 2000, cacheWrite: 0, totalTokens: 3800, costTotal: 0.0012 },
+    });
+    store.handleEvent({
+      type: "pi_event",
+      taskId: "inv-01-correctness",
+      role: "investigator",
+      event: {
+        type: "tool_execution_start",
+        toolCallId: "tc-1",
+        toolName: "review_search",
+        args: { query: "findCustomer", revision: "target" },
+      },
+    });
+    const widgetLines = renderLiveReviewWidget(store, null).join("\n");
+    expect(widgetLines).toContain("3.8k tok");
+    expect(widgetLines).toContain("1 tool call(s)");
+    expect(widgetLines).toContain('review_search(target "findCustomer")');
+    expect(formatTokenBreakdown(store.getTotalUsage())).toContain("cache 2.0k");
 
     // Tab switches to worker #2
     comp.handleInput("\t");
