@@ -3,8 +3,6 @@ import {
   type Candidate,
   type CandidateDecision,
   type DiffAnchor,
-  type EvidenceRef,
-  type InvestigatorSubmission,
   type Location,
   type ReviewComment,
   type ReviewReport,
@@ -75,70 +73,11 @@ export function planInvestigationTasks(
   ];
 }
 
-function dedupeEvidence(refs: readonly EvidenceRef[]): EvidenceRef[] {
-  const seen = new Set<string>();
-  const out: EvidenceRef[] = [];
-  for (const ref of refs) {
-    const key = `${ref.revision}:${ref.path}:${ref.line}:${ref.endLine ?? ""}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push(ref);
-    }
-  }
-  return out;
-}
-
-export function deduplicateFindings(
-  submissions: readonly InvestigatorSubmission[],
-): Candidate[] {
-  const byKey = new Map<string, Candidate>();
-  let nextIndex = 1;
-
-  const sortedSubmissions = [...submissions].sort((a, b) =>
-    a.taskId.localeCompare(b.taskId),
-  );
-
-  for (const sub of sortedSubmissions) {
-    for (const finding of sub.findings) {
-      const key = [
-        finding.fingerprint,
-        finding.location.newPath,
-        finding.location.side,
-        finding.location.startLine,
-        finding.location.endLine,
-        finding.symbol ?? "",
-      ].join("::");
-
-      const existing = byKey.get(key);
-      if (existing) {
-        if (!existing.originatingTaskIds.includes(sub.taskId)) {
-          existing.originatingTaskIds.push(sub.taskId);
-        }
-        existing.evidence = dedupeEvidence([
-          ...existing.evidence,
-          ...finding.evidence,
-        ]);
-      } else {
-        const id = `C${String(nextIndex++).padStart(3, "0")}`;
-        byKey.set(key, {
-          id,
-          fingerprint: finding.fingerprint,
-          title: finding.title,
-          severity: finding.severity,
-          anchorId: finding.anchorId,
-          location: finding.location,
-          symbol: finding.symbol,
-          body: finding.body,
-          suggestion: finding.suggestion,
-          evidence: dedupeEvidence(finding.evidence),
-          originatingTaskIds: [sub.taskId],
-        });
-      }
-    }
-  }
-
-  return [...byKey.values()];
-}
+export {
+  areClaimsSemanticallyEquivalent,
+  deduplicateFindings,
+  detectEffectClass,
+} from "./dedupe.js";
 
 export function decideCandidate(
   candidateId: string,

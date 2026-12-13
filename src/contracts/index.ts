@@ -45,6 +45,8 @@ export const FindingClaimSchema = z.object({
   anchorId: z.string().min(1),
   location: LocationSchema,
   symbol: z.string().min(1).optional(),
+  trigger: z.string().min(1).optional(),
+  effect: z.string().min(1).optional(),
   body: z.string().min(1),
   suggestion: z.string().min(1).optional(),
   evidence: z.array(EvidenceRefSchema).min(1),
@@ -99,6 +101,19 @@ export const TokenUsageSchema = z.object({
 });
 export type TokenUsage = z.infer<typeof TokenUsageSchema>;
 
+export const ClaimProvenanceSchema = z.object({
+  taskId: z.string().min(1),
+  fingerprint: z.string().min(1),
+  title: z.string().min(1),
+  anchorId: z.string().min(1),
+  severity: SeveritySchema,
+  trigger: z.string().min(1).optional(),
+  effect: z.string().min(1).optional(),
+  body: z.string().min(1),
+  evidence: z.array(EvidenceRefSchema).min(1),
+});
+export type ClaimProvenance = z.infer<typeof ClaimProvenanceSchema>;
+
 export const CandidateSchema = z.object({
   id: z.string().min(1),
   fingerprint: z.string().min(1),
@@ -107,10 +122,14 @@ export const CandidateSchema = z.object({
   anchorId: z.string().min(1),
   location: LocationSchema,
   symbol: z.string().min(1).optional(),
+  trigger: z.string().min(1).optional(),
+  effect: z.string().min(1).optional(),
   body: z.string().min(1),
   suggestion: z.string().min(1).optional(),
   evidence: z.array(EvidenceRefSchema).min(1),
   originatingTaskIds: z.array(z.string().min(1)).min(1),
+  mergedFingerprints: z.array(z.string().min(1)).optional(),
+  claims: z.array(ClaimProvenanceSchema).optional(),
 });
 export type Candidate = z.infer<typeof CandidateSchema>;
 
@@ -446,6 +465,43 @@ export const ReviewReportSchema = z.object({
 });
 export type ReviewReport = z.infer<typeof ReviewReportSchema>;
 
+export const PilotCeilingsSchema = z.object({
+  maxConcurrency: z.number().int().positive().default(4),
+  maxDiscoveryTasks: z.number().int().positive().default(12),
+  maxValidationLaunches: z.number().int().positive().default(30),
+  runTimeoutMs: z.number().int().positive().default(15 * 60 * 1000),
+  maxTotalTokens: z.number().int().positive().optional(),
+  maxCostTotal: z.number().positive().optional(),
+  maxTaskRetries: z.number().int().nonnegative().default(0),
+});
+export type PilotCeilings = z.infer<typeof PilotCeilingsSchema>;
+
+export const DEFAULT_PILOT_CEILINGS: PilotCeilings = {
+  maxConcurrency: 4,
+  maxDiscoveryTasks: 12,
+  maxValidationLaunches: 30,
+  runTimeoutMs: 15 * 60 * 1000,
+  maxTaskRetries: 0,
+};
+
+export const AcceptedTaskResultSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  runId: z.string().min(1),
+  taskId: z.string().min(1),
+  attempt: z.number().int().positive(),
+  role: WorkerRoleSchema,
+  acceptedAt: z.string().min(1),
+  submission: WorkerSubmissionSchema,
+});
+export type AcceptedTaskResult = z.infer<typeof AcceptedTaskResultSchema>;
+
+export const LaunchCountsSchema = z.object({
+  discovery: z.number().int().nonnegative(),
+  validation: z.number().int().nonnegative(),
+  total: z.number().int().nonnegative(),
+});
+export type LaunchCounts = z.infer<typeof LaunchCountsSchema>;
+
 export const RunManifestSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
   runId: z.string().min(1),
@@ -457,6 +513,8 @@ export const RunManifestSchema = z.object({
   finishedAt: z.string().optional(),
   usage: TokenUsageSchema,
   peakConcurrency: z.number().int().nonnegative(),
+  ceilings: PilotCeilingsSchema.optional(),
+  launchCounts: LaunchCountsSchema.optional(),
   errors: z.array(z.string()),
 });
 export type RunManifest = z.infer<typeof RunManifestSchema>;

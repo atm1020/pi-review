@@ -461,6 +461,10 @@ export class PiWorkerAdapter implements WorkerProcessAdapter {
       let submission: WorkerSubmission | undefined;
       let submissionError: string | undefined;
 
+      if (options.signal?.aborted) {
+        aborted = true;
+      }
+
       if (!aborted && !spawnError && exitCode === 0) {
         try {
           const rawSub = await readFile(task.submissionPath, "utf8");
@@ -469,6 +473,18 @@ export class PiWorkerAdapter implements WorkerProcessAdapter {
             submissionError = `Invalid submission schema: ${parsed.error.message}`;
           } else if (parsed.data.taskId !== task.taskId) {
             submissionError = `Submission taskId mismatch: expected ${task.taskId}, got ${parsed.data.taskId}`;
+          } else if (
+            task.role === "investigator" &&
+            parsed.data.kind !== "investigation"
+          ) {
+            submissionError = `Submission kind mismatch: expected investigation, got ${parsed.data.kind}`;
+          } else if (
+            task.role !== "investigator" &&
+            (parsed.data.kind !== "validation" ||
+              parsed.data.role !== task.role ||
+              (task.candidate && parsed.data.candidateId !== task.candidate.id))
+          ) {
+            submissionError = `Submission role/candidate mismatch for validator task ${task.taskId}`;
           } else {
             submission = parsed.data;
           }
