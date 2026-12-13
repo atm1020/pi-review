@@ -63,7 +63,7 @@ import {
 } from "../../reporters/index.js";
 import { TrustedResultAcceptor } from "./acceptance.js";
 import { LocalConcurrencyPool, PoolCeilingError } from "./pool.js";
-import type { WorkerProcessAdapter } from "./types.js";
+import type { WorkerProcessAdapter, WorkerStreamEvent } from "./types.js";
 
 export interface LocalReviewRunOptions {
   repoRoot: string;
@@ -82,6 +82,7 @@ export interface LocalReviewRunOptions {
   adapter: WorkerProcessAdapter;
   signal?: AbortSignal;
   onProgress?: (progress: ReviewProgressSnapshot) => void;
+  onWorkerEvent?: (event: WorkerStreamEvent) => void;
 }
 
 export interface LocalReviewRunOutcome {
@@ -387,6 +388,7 @@ export async function runLocalReview(
           signal: runController.signal,
           timeoutMs: options.workerTimeoutMs,
           onEvent: (ev) => {
+            options.onWorkerEvent?.(ev);
             if (ev.type === "usage_update") {
               attemptUsage.set(attemptKey, ev.usage);
               pool.setAttemptUsage(attemptKey, ev.usage);

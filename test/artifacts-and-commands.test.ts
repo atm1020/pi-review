@@ -779,6 +779,7 @@ describe("Milestone 6: Coordinator slash commands & run-scoped finding IDs", () 
       "review-show",
       "review-status",
       "review-verify",
+      "review-watch",
     ]);
   });
 

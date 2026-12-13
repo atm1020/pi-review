@@ -20,15 +20,24 @@ import {
 } from "../executors/local/runner.js";
 import type { WorkerProcessAdapter } from "../executors/local/types.js";
 import {
+  loadWatchStoreFromRunDir,
+  WorkerWatchStore,
+} from "../executors/local/worker-watch.js";
+import {
   exportRunArtifacts,
   renderFindingDetail,
   renderTerminalSummary,
   type ExportFormat,
 } from "../reporters/index.js";
+import {
+  renderWatchTextSummary,
+  ReviewWatchComponent,
+} from "./watch-ui.js";
 
 interface ActiveRunState {
   controller: AbortController;
   progress: ReviewProgressSnapshot | null;
+  watchStore: WorkerWatchStore;
   promise: Promise<void>;
 }
 
@@ -263,6 +272,7 @@ export function createReviewCoordinatorExtension(
   return function reviewCoordinatorExtension(pi: ExtensionAPI): void {
     let activeRun: ActiveRunState | null = null;
     let lastOutcome: LocalReviewRunOutcome | null = null;
+    let lastWatchStore: WorkerWatchStore | null = null;
 
     pi.on("session_shutdown", async () => {
       if (activeRun) {
@@ -308,12 +318,15 @@ export function createReviewCoordinatorExtension(
           useNono: parsed.useNono ?? false,
         });
 
+        const watchStore = new WorkerWatchStore("active");
         const state: ActiveRunState = {
           controller,
           progress: null,
+          watchStore,
           promise: Promise.resolve(),
         };
         activeRun = state;
+        lastWatchStore = watchStore;
 
         const targetLabel =
           parsed.target?.kind === "base"
@@ -326,7 +339,7 @@ export function createReviewCoordinatorExtension(
 
         ctx.ui.setStatus("pi-review", "review: starting...");
         ctx.ui.notify(
-          `Started local code review ${targetLabel}. Parent session remains interactive.`,
+          `Started local code review ${targetLabel}. Parent session remains interactive (use /review-watch to inspect live investigators & validators).`,
           "info",
         );
 
@@ -344,6 +357,9 @@ export function createReviewCoordinatorExtension(
           onProgress: (progress) => {
             state.progress = progress;
             ctx.ui.setStatus("pi-review", formatProgressLine(progress));
+          },
+          onWorkerEvent: (ev) => {
+            state.watchStore.handleEvent(ev);
           },
         })
           .then((outcome) => {
@@ -657,16 +673,19 @@ export function createReviewCoordinatorExtension(
         });
 
         const controller = new AbortController();
+        const watchStore = new WorkerWatchStore(runId);
         const state: ActiveRunState = {
           controller,
           progress: null,
+          watchStore,
           promise: Promise.resolve(),
         };
         activeRun = state;
+        lastWatchStore = watchStore;
 
         ctx.ui.setStatus("pi-review", `review[${runId}]: resuming...`);
         ctx.ui.notify(
-          `Resuming review run ${runId}. Parent session remains interactive.`,
+          `Resuming review run ${runId}. Parent session remains interactive (use /review-watch to inspect live workers).`,
           "info",
         );
 
@@ -687,6 +706,9 @@ export function createReviewCoordinatorExtension(
           onProgress: (progress) => {
             state.progress = progress;
             ctx.ui.setStatus("pi-review", formatProgressLine(progress));
+          },
+          onWorkerEvent: (ev) => {
+            state.watchStore.handleEvent(ev);
           },
         })
           .then((outcome) => {
@@ -787,16 +809,19 @@ export function createReviewCoordinatorExtension(
         });
 
         const controller = new AbortController();
+        const watchStore = new WorkerWatchStore(`verify-${runId}`);
         const state: ActiveRunState = {
           controller,
           progress: null,
+          watchStore,
           promise: Promise.resolve(),
         };
         activeRun = state;
+        lastWatchStore = watchStore;
 
         ctx.ui.setStatus("pi-review", `reverify[${runId}]: starting...`);
         ctx.ui.notify(
-          `Started reverification of ${runId} (reusing saved discovery evidence). Parent session remains interactive.`,
+          `Started reverification of ${runId} (reusing saved discovery evidence). Parent session remains interactive (use /review-watch to inspect live validators).`,
           "info",
         );
 
@@ -813,6 +838,9 @@ export function createReviewCoordinatorExtension(
           onProgress: (progress) => {
             state.progress = progress;
             ctx.ui.setStatus("pi-review", formatProgressLine(progress));
+          },
+          onWorkerEvent: (ev) => {
+            state.watchStore.handleEvent(ev);
           },
         })
           .then((outcome) => {
@@ -841,6 +869,84 @@ export function createReviewCoordinatorExtension(
               activeRun = null;
             }
           });
+      },
+    });
+
+    pi.registerCommand("review-watch", {
+      description:
+        "Watch and switch between live or saved investigators and validators ([--run <runId>] [--task <taskId>] [--output-dir <path>])",
+      handler: async (args: string, ctx: ExtensionContext) => {
+        const parsed = parseSimpleFlags(args);
+        if (parsed.error) {
+          ctx.ui.notify(`Invalid /review-watch arguments: ${parsed.error}`, "error");
+          return;
+        }
+
+        const runFlag = parsed.flags.get("--run");
+        const taskFlag = parsed.flags.get("--task");
+        const outputDir = parsed.flags.get("--output-dir");
+        const requestedRunId =
+          typeof runFlag === "string" ? runFlag : parsed.positionals[0];
+        const initialTaskId =
+          typeof taskFlag === "string" ? taskFlag : undefined;
+
+        const outputRoot = resolveOutputRoot(
+          ctx.cwd,
+          typeof outputDir === "string" ? outputDir : undefined,
+        );
+
+        let store: WorkerWatchStore | null = null;
+
+        if (requestedRunId) {
+          store = await loadWatchStoreFromRunDir(path.join(outputRoot, requestedRunId));
+        } else if (activeRun) {
+          store = activeRun.watchStore;
+        } else if (lastWatchStore && lastWatchStore.listWorkers("all").length > 0) {
+          store = lastWatchStore;
+        } else {
+          const runs = await listSavedRuns(outputRoot);
+          const latest = runs[0];
+          if (latest) {
+            store = await loadWatchStoreFromRunDir(latest.runDir);
+          }
+        }
+
+        if (!store) {
+          ctx.ui.notify(
+            "No active or saved review run to watch. Start one with /review first.",
+            "info",
+          );
+          return;
+        }
+
+        const uiWithCustom = ctx.ui as ExtensionContext["ui"] & {
+          custom?: <T>(
+            factory: (
+              tui: { requestRender?: () => void; terminal?: { rows?: number } },
+              theme: { fg?: (c: string, t: string) => string; bold?: (t: string) => string },
+              keybindings: unknown,
+              done: (value: T) => void,
+            ) => ReviewWatchComponent,
+          ) => Promise<T>;
+        };
+
+        if (ctx.mode === "tui" && typeof uiWithCustom.custom === "function") {
+          await uiWithCustom.custom<void>((tui, theme, _keybindings, done) => {
+            return new ReviewWatchComponent({
+              store,
+              tui,
+              theme,
+              initialTaskId,
+              onClose: () => done(undefined),
+            });
+          });
+          return;
+        }
+
+        ctx.ui.notify(
+          renderWatchTextSummary(store, { taskId: initialTaskId }),
+          "info",
+        );
       },
     });
   };

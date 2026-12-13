@@ -60,7 +60,7 @@ import {
   resolveEffectiveVersions,
   type LocalReviewRunOutcome,
 } from "./runner.js";
-import type { WorkerProcessAdapter } from "./types.js";
+import type { WorkerProcessAdapter, WorkerStreamEvent } from "./types.js";
 
 export interface ReconcileOrphanAttemptsResult {
   runDir: string;
@@ -80,6 +80,7 @@ export interface ResumeLocalReviewOptions {
   ceilings?: Partial<PilotCeilings>;
   signal?: AbortSignal;
   onProgress?: (progress: ReviewProgressSnapshot) => void;
+  onWorkerEvent?: (event: WorkerStreamEvent) => void;
 }
 
 export interface ResumeLocalReviewOutcome extends LocalReviewRunOutcome {
@@ -98,6 +99,7 @@ export interface ReverifyLocalReviewOptions {
   ceilings?: Partial<PilotCeilings>;
   signal?: AbortSignal;
   onProgress?: (progress: ReviewProgressSnapshot) => void;
+  onWorkerEvent?: (event: WorkerStreamEvent) => void;
 }
 
 function buildRoleInstructions(role: WorkerRole, lens?: string): string {
@@ -1128,6 +1130,7 @@ export async function resumeLocalReview(
           signal: runController.signal,
           timeoutMs: options.workerTimeoutMs,
           onEvent: (ev) => {
+            options.onWorkerEvent?.(ev);
             if (ev.type === "usage_update") {
               attemptUsage.set(attemptKey, ev.usage);
               pool.setAttemptUsage(attemptKey, ev.usage);
@@ -1635,6 +1638,7 @@ export async function reverifyLocalReview(
           signal: runController.signal,
           timeoutMs: options.workerTimeoutMs,
           onEvent: (ev) => {
+            options.onWorkerEvent?.(ev);
             if (ev.type === "usage_update") {
               attemptUsage.set(attemptKey, ev.usage);
               pool.setAttemptUsage(attemptKey, ev.usage);
